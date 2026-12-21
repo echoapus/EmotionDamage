@@ -18,6 +18,9 @@ enum SyntheticClip {
         var size: CGSize = CGSize(width: 640, height: 360)
         var fps: Int32 = 30
         var frameCount: Int = 45
+        /// Optional explicit per-frame presentation timestamps for VFR clips (strictly increasing).
+        /// When non-nil, overrides `frameCount` and uniform `1 / fps` frame spacing.
+        var framePTS: [CMTime]? = nil
         /// Motion in normalized DISPLAY coordinates from frame `i - 1` to frame `i` (`i >= 1`).
         var perFrameMotion: (Int) -> Similarity = { _ in .identity }
         var preferredTransform: CGAffineTransform = .identity
@@ -70,10 +73,19 @@ enum SyntheticClip {
             sourcePixelBufferAttributes: sourceBufferAttributes
         )
 
+        let totalVideoFrames = options.framePTS?.count ?? options.frameCount
+        let nominalStep = 1.0 / Double(max(1, options.fps))
+        let clipDurationSeconds: Double
+        if let ptsList = options.framePTS, let lastPTS = ptsList.last {
+            clipDurationSeconds = max(nominalStep, CMTimeGetSeconds(lastPTS) + nominalStep)
+        } else {
+            clipDurationSeconds = Double(totalVideoFrames) * nominalStep
+        }
+
         let audioState = try makeAudioWriterState(
             kind: options.audio,
             writer: writer,
-            durationSeconds: Double(options.frameCount) / Double(max(1, options.fps))
+            durationSeconds: clipDurationSeconds
         )
 
         guard writer.startWriting() else {
@@ -83,7 +95,8 @@ enum SyntheticClip {
                 userInfo: [NSLocalizedDescriptionKey: "AVAssetWriter.startWriting() failed"]
             )
         }
-        writer.startSession(atSourceTime: .zero)
+        let initialSessionTime = options.framePTS?.first.map { CMTimeMinimum(.zero, $0) } ?? .zero
+        writer.startSession(atSourceTime: initialSessionTime)
 
         var cutFrames = options.cutsAtFrames
         if let singleCut = options.cutAtFrame {
@@ -101,7 +114,7 @@ enum SyntheticClip {
         var cumulative = Similarity.identity
         var currentSceneSeed = 0
         var videoIndex = 0
-        var videoDone = options.frameCount <= 0
+        var videoDone = totalVideoFrames <= 0
         if videoDone {
             videoInput.markAsFinished()
         }
@@ -134,7 +147,12 @@ enum SyntheticClip {
 
             let writeVideoNext: Bool
             if videoReady && audioReady, let audioState {
-                let nextVideoTime = Double(videoIndex) / Double(max(1, options.fps))
+                let nextVideoTime: Double
+                if let ptsList = options.framePTS {
+                    nextVideoTime = CMTimeGetSeconds(ptsList[videoIndex])
+                } else {
+                    nextVideoTime = Double(videoIndex) / Double(max(1, options.fps))
+                }
                 let nextAudioTime = Double(audioFramesWritten) / audioState.sampleRate
                 writeVideoNext = nextVideoTime <= nextAudioTime
             } else {
@@ -180,7 +198,12 @@ enum SyntheticClip {
 
                 ciContext.render(storedImage, to: pixelBuffer)
 
-                let pts = CMTime(value: CMTimeValue(videoIndex), timescale: options.fps)
+                let pts: CMTime
+                if let ptsList = options.framePTS {
+                    pts = ptsList[videoIndex]
+                } else {
+                    pts = CMTime(value: CMTimeValue(videoIndex), timescale: options.fps)
+                }
                 guard adaptor.append(pixelBuffer, withPresentationTime: pts) else {
                     throw writer.error ?? NSError(
                         domain: "SyntheticClip",
@@ -190,7 +213,7 @@ enum SyntheticClip {
                 }
 
                 videoIndex += 1
-                if videoIndex >= options.frameCount {
+                if videoIndex >= totalVideoFrames {
                     videoInput.markAsFinished()
                     videoDone = true
                 }
@@ -225,6 +248,10 @@ enum SyntheticClip {
         }
 
         try checkWriterHealthy(writer)
+        if let ptsList = options.framePTS, let lastPTS = ptsList.last {
+            let tailDuration = CMTime(value: 1, timescale: max(1, options.fps))
+            writer.endSession(atSourceTime: CMTimeAdd(lastPTS, tailDuration))
+        }
         if let finishError = try finishWritingSync(writer) {
             throw finishError
         }
