@@ -5,7 +5,7 @@ public enum AnalysisReport {
                             settings: StabilizationSettings) -> String {
         let failures = sidecar.frames.enumerated().compactMap { index, frame -> (Int, String)? in
             guard frame.failed else { return nil }
-            return (index, frame.failureReason ?? "no reason recorded")
+            return (index, normalize(frame.failureReason ?? "no reason recorded"))
         }
         var lines = [
             "Frame count: \(sidecar.frames.count)",
@@ -37,6 +37,16 @@ public enum AnalysisReport {
             let frames = first == last ? "frame \(first)" : "frames \(first)–\(last)"
             return "\(frames): \(group[0].1)"
         }
+    }
+
+    private static func normalize(_ reason: String) -> String {
+        reason.split(separator: ";", omittingEmptySubsequences: false).map { part in
+            let part = part.trimmingCharacters(in: .whitespaces)
+            if let range = part.range(of: #"^frame [0-9]+: "#, options: .regularExpression) {
+                return String(part[range.upperBound...])
+            }
+            return part
+        }.joined(separator: "; ")
     }
 
     private static func format(_ frames: [Int]) -> String {
