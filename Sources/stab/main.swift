@@ -1,10 +1,13 @@
+import AVFoundation
 import Foundation
 import StabCore
 
-// Command-line front end (plan.md §1). `render` arrives in M2.
+// Command-line front end (plan.md §1).
 let usage = """
 usage: stab probe <file>
-       stab analyze <file> [--long-edge 960] [--smooth 1.0] [--mode smooth|lock] [--crop 5]
+       stab analyze <file> [options]
+       stab render <file> [options] [--codec h264|hevc|prores422] [--out <file>]
+options: [--long-edge 960] [--smooth 1.0] [--mode smooth|lock] [--crop 5] [--resampling bilinear|bicubic|lanczos]
 """
 
 func fail(_ message: String, code: Int32 = 1) -> Never {
@@ -17,6 +20,19 @@ func option(_ name: String, in args: [String]) -> String? {
     return args[i + 1]
 }
 
+/// Prints "<label> 10%" … to stderr once per decile. A @Sendable closure cannot mutate a captured var,
+/// so the last decile lives in a box (progress is reported from one task at a time).
+func progressPrinter(_ label: String) -> @Sendable (Double) -> Void {
+    final class Box: @unchecked Sendable { var lastDecile = -1 }
+    let box = Box()
+    return { fraction in
+        let decile = Int(fraction * 10)
+        guard decile != box.lastDecile else { return }
+        box.lastDecile = decile
+        FileHandle.standardError.write(Data("\(label) \(decile * 10)%\n".utf8))
+    }
+}
+
 func printProbe(_ p: ProbeResult) {
     print("size: \(Int(p.displaySize.width))x\(Int(p.displaySize.height)) (stored \(Int(p.naturalSize.width))x\(Int(p.naturalSize.height)))")
     print("video: \(p.videoCodec) \(p.bitsPerComponent)-bit, \(String(format: "%.3f", p.nominalFrameRate)) fps, \(String(format: "%.2f", p.durationSeconds)) s")
@@ -27,7 +43,7 @@ func printProbe(_ p: ProbeResult) {
     }
 }
 
-func analyze(_ url: URL, args: [String]) async throws {
+func analyze(_ url: URL, args: [String]) async throws -> (ProbeResult, Sidecar, StabilizationSettings, CorrectionPlan) {
     let probe = try await Probe.probe(url)
     printProbe(probe)
     let fingerprint = try await Fingerprinter.fingerprint(url)
@@ -38,41 +54,37 @@ func analyze(_ url: URL, args: [String]) async throws {
         sidecar = existing
     } else {
         let longEdge = option("--long-edge", in: args).flatMap(Int.init) ?? 960
-        // A @Sendable closure cannot mutate a captured var; keep the throttle state in a box.
-        final class Throttle: @unchecked Sendable { var lastDecile = -1 }
-        let throttle = Throttle()
-        let analysis = try await Analyzer.analyze(url, probe: probe, longEdge: longEdge) { fraction in
-            let decile = Int(fraction * 10)
-            if decile != throttle.lastDecile {
-                throttle.lastDecile = decile
-                FileHandle.standardError.write(Data("analyzing \(decile * 10)%\n".utf8))
-            }
-        }
+        let analysis = try await Analyzer.analyze(url, probe: probe, longEdge: longEdge,
+                                                  progress: progressPrinter("analyzing"))
         sidecar = Sidecar(fingerprint: fingerprint, analysis: analysis, nominalFrameRate: probe.nominalFrameRate)
         let written = try SidecarStore.save(sidecar, for: url)
         print("sidecar: written \(written.path)")
     }
 
-    let failed = sidecar.frames.enumerated().filter { $0.element.failed }
-    print("frames: \(sidecar.frames.count), analysis \(sidecar.analysisWidth)x\(sidecar.analysisHeight), failed \(failed.count)")
-    for (index, frame) in failed.prefix(20) {
-        print("  frame \(index): \(frame.failureReason ?? "failed")")
-    }
-    if failed.count > 20 { print("  ... \(failed.count - 20) more") }
-    print("cuts: \(sidecar.effectiveCuts.map(String.init).joined(separator: ", "))")
-
     var settings = StabilizationSettings()
     if let s = option("--smooth", in: args).flatMap(Double.init) { settings.smoothingSeconds = s }
     if let m = option("--mode", in: args).flatMap(SmoothingMode.init(rawValue:)) { settings.mode = m }
     if let c = option("--crop", in: args).flatMap(Double.init) { settings.cropPercent = c }
+    if let r = option("--resampling", in: args).flatMap(Resampling.init(rawValue:)) { settings.resampling = r }
     let plan = TrajectoryPlanner.plan(frames: sidecar.frames, cuts: sidecar.effectiveCuts,
-                                      frameRate: sidecar.nominalFrameRate, settings: settings)
-    let zoom = 1 / (1 - min(max(settings.cropPercent, 0), 20) / 100)
-    let maxShift = plan.transforms.map { hypot($0.tx, $0.ty) }.max() ?? 0
-    let maxRotation = plan.transforms.map { abs($0.rotation) }.max() ?? 0
-    print(String(format: "plan: mode %@, smoothing %.2f s, crop %.1f%% (zoom %.3f), max correction shift %.4f (frame heights), rotation %.3f°",
-                 settings.mode.rawValue, settings.smoothingSeconds, settings.cropPercent, zoom,
-                 maxShift, maxRotation * 180 / .pi))
+                                      frameRate: sidecar.nominalFrameRate,
+                                      aspectRatio: Double(probe.displaySize.width / probe.displaySize.height),
+                                      settings: settings)
+    print(AnalysisReport.text(sidecar: sidecar, plan: plan, settings: settings))
+    return (probe, sidecar, settings, plan)
+}
+
+func render(_ url: URL, args: [String]) async throws {
+    let (probe, sidecar, settings, plan) = try await analyze(url, args: args)
+    let codec = option("--codec", in: args).flatMap(ExportCodec.init(rawValue:)) ?? (probe.isHDR ? .hevc : .h264)
+    let destination = option("--out", in: args).map { URL(fileURLWithPath: $0) }
+        ?? Exporter.defaultDestination(for: url, codec: codec)
+    let composition = try await StabilizationComposition.make(
+        asset: AVURLAsset(url: url), probe: probe, times: sidecar.frames.map(\.time),
+        plan: plan, resampling: settings.resampling)
+    try await Exporter.export(source: url, probe: probe, composition: composition, codec: codec,
+                              to: destination, progress: progressPrinter("exporting"))
+    print("exported: \(destination.path)")
 }
 
 let args = Array(CommandLine.arguments.dropFirst())
@@ -82,7 +94,8 @@ let url = URL(fileURLWithPath: args[1])
 do {
     switch args[0] {
     case "probe": printProbe(try await Probe.probe(url))
-    case "analyze": try await analyze(url, args: args)
+    case "analyze": _ = try await analyze(url, args: args)
+    case "render": try await render(url, args: args)
     default: fail(usage, code: 64)
     }
 } catch {
