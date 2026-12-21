@@ -25,7 +25,7 @@ stab (CLI)      stab analyze|render|probe <file> [--smooth 1.0 --mode lock --cro
 StabilizeApp    SwiftUI: drop zone, Analyze, 3 sliders, mode switch, before/after, Export
 ```
 
-Build: an Xcode project with the app target and a local Swift package (`StabCore` + `stab`). Requires macOS 15+ and Xcode 16+ on Apple Silicon.
+Build: a single Swift package, no `.xcodeproj` (`StabCore` library, `stab` and `StabilizeApp` executables). `swift-tools-version: 6.0` with Swift 5 language mode. CI runs on GitHub Actions `macos-15`. Requires macOS 15+ on Apple Silicon.
 
 ## 2. Technical approach per area
 
@@ -42,7 +42,7 @@ Two candidate paths, both using Vision (so no justification for custom tracking 
 | Moving subject (A5) | Global fit, so it may get pulled by the subject | RANSAC rejects the subject as outliers |
 | Speed | Faster | Slower; needs measuring against N1 |
 
-**Plan:** implement both in the spike and measure speed against N1 (≥ 0.5× realtime at 1080p, analysis at 960 px) plus accuracy on synthetic frames. **Default expectation: B**, because it covers #4, A5 and cut detection with one mechanism. Fall back to A, plus a residual-based confidence, if B misses N1 even at `.low` accuracy.
+**Decision (revised): build B only**, because it covers #4, A5 and cut detection with one mechanism. Correctness is checked in CI on synthetic frames. Speed (N1) can only be measured on the real M5 in M4; if B misses N1 even at `.low` accuracy, fall back to A plus a residual-based confidence.
 
 - Coordinate verification (§9 risk): unit tests render a synthetic textured frame with a known shift, rotation and scale, then assert that the recovered parameters have the right sign and size. This test is written before any other code uses the estimator.
 - Input: `AVAssetReaderTrackOutput` → `vImage`/Metal downscale to a gray `OneComponent8` buffer, long edge 960 by default (configurable, #2). Frames are rotated into **display orientation** before Vision sees them (#35).
@@ -111,7 +111,7 @@ A single window: drop zone or Open button → Analyze (with a progress bar and C
 
 | Stage | Work | Exit check |
 |---|---|---|
-| **M1 (wk 1)** | Day 1–2: motion spike A vs B, synthetic coordinate tests, **rotation spike on a portrait clip** (§9). Then: probe, analysis, sidecar, smoothing, Metal bicubic warp, export with audio passthrough, all in the CLI. | `stab render portrait.mov` gives the right orientation, audio in sync, sidecar reused on second run |
+| **M1 (wk 1)** | Synthetic coordinate tests and a **synthetic portrait clip with a rotation tag** generated in CI (§9). Then: probe, analysis, sidecar, smoothing, wired into the CLI. | CI: synthetic shift/rotate/scale recovered with correct sign; rotation tag detected; sidecar reused on second run |
 | **M2 (wk 2)** | SwiftUI shell, preview pipeline, sliders, mode switch, before/after, settings persistence, cancellation. | Slider → preview < 1 s on 1080p (N2) |
 | **M3 (wk 3)** | Cut detection + manual edits in sidecar; crop solver + clamping report; diagnostics report; HDR/10-bit rules; metadata; 360/unsupported rejection; Lanczos. | A6, A11, A12, A13 pass on the CLI |
 | **M4 (wk 4)** | Run A1–A13, measure N1–N3 on base M5 (Instruments memory trace over A9), tune thresholds and defaults, write docs and the sidecar spec, first-time-user test. | §6 report complete |
@@ -135,7 +135,7 @@ A single window: drop zone or Open button → Analyze (with a progress bar and C
 
 ## 6. Deliverables mapping (§7)
 
-1. App plus `stab` CLI, buildable with `xcodebuild`.
+1. App plus `stab` CLI, buildable with `swift build`.
 2. `README.md` (build steps, supported inputs #37, dropped metadata #36, resolution loss #15, rolling shutter and other limits), `ARCHITECTURE.md`.
 3. `acceptance/REPORT.md` with clips or file references for A1–A13 and N1–N3 data.
 4. `SIDECAR.md`: schema, version policy, fingerprint method.
