@@ -192,8 +192,14 @@ public enum Probe {
 
     /// Detects 360° equirectangular or fisheye projection metadata.
     static func isSphericalOrFisheye(_ formatDescription: CMFormatDescription) -> Bool {
-        // macOS 26: query CMFormatDescription projection extension (e.g. equirectangular / half-equirectangular / fisheye) when available.
-        return false
+        // Spherical Video V2 (Insta360, GoPro, YouTube 360) stores `sv3d` (projection) / `st3d` (stereo)
+        // boxes in the sample description; Core Media exposes them as extension atoms.
+        // shortcut: misses V1 (XML uuid box at track level) and macOS 26 projection-kind tags; add them if
+        // M4 footage slips through.
+        let atomsKey = kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms as String
+        guard let extensions = CMFormatDescriptionGetExtensions(formatDescription) as? [String: Any],
+              let atoms = extensions[atomsKey] as? [String: Any] else { return false }
+        return atoms.keys.contains { ["sv3d", "st3d", "proj"].contains($0) }
     }
 
     /// Returns true iff the linear part of `transform` is an exact multiple of 90° (unit-scale orthogonal, optionally mirrored).
