@@ -5,6 +5,10 @@ import Foundation
 
 public enum Fingerprinter {
     public static func fingerprint(_ url: URL) async throws -> Fingerprint {
+        if Task.isCancelled {
+            throw StabilizeError.cancelled
+        }
+
         var freshURL = url
         freshURL.removeAllCachedResourceValues()
 
@@ -24,13 +28,26 @@ public enum Fingerprinter {
         let modificationTime = resourceValues.contentModificationDate?.timeIntervalSince1970 ?? 0
 
         let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
-        let videoTracks = try await asset.loadTracks(withMediaType: .video)
+        let videoTracks: [AVAssetTrack]
+        do {
+            videoTracks = try await asset.loadTracks(withMediaType: .video)
+        } catch {
+            throw StabilizeError.failed("Failed loading video tracks for fingerprint: \(error.localizedDescription)")
+        }
         guard let videoTrack = videoTracks.first else {
             throw StabilizeError.rejected("Cannot fingerprint file without a video track.")
         }
 
-        let trackTimeRange = try await videoTrack.load(.timeRange)
-        let assetDuration = try await asset.load(.duration)
+        let trackTimeRange: CMTimeRange
+        let assetDuration: CMTime
+        do {
+            async let rangeLoad = videoTrack.load(.timeRange)
+            async let durationLoad = asset.load(.duration)
+            trackTimeRange = try await rangeLoad
+            assetDuration = try await durationLoad
+        } catch {
+            throw StabilizeError.failed("Failed loading timing metadata for fingerprint: \(error.localizedDescription)")
+        }
 
         let start = trackTimeRange.start.isNumeric ? trackTimeRange.start : .zero
         let duration: CMTime
@@ -98,6 +115,7 @@ public enum Fingerprinter {
         }
 
         var hasher = SHA256()
+        var totalBytesHashed: Int64 = 0
         let chunkCapacity = 64 * 1024
         var scratch = [UInt8](repeating: 0, count: chunkCapacity)
 
@@ -129,13 +147,31 @@ public enum Fingerprinter {
                 scratch.withUnsafeBytes { rawBuf in
                     hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: rawBuf[0..<toCopy]))
                 }
+                totalBytesHashed += Int64(toCopy)
                 offset += toCopy
             }
+        }
+
+        if Task.isCancelled {
+            reader.cancelReading()
+            throw StabilizeError.cancelled
         }
 
         if reader.status == .failed {
             let msg = reader.error?.localizedDescription ?? "unknown reader failure"
             throw StabilizeError.failed("Compressed video sample read failed: \(msg)")
+        }
+
+        guard totalBytesHashed > 0 else {
+            let startSec = CMTimeGetSeconds(timeRange.start)
+            let durSec = CMTimeGetSeconds(timeRange.duration)
+            throw StabilizeError.failed(
+                String(
+                    format: "Compressed video sample range [%.3f s, +%.3f s] yielded 0 bytes for fingerprint.",
+                    startSec.isFinite ? startSec : 0.0,
+                    durSec.isFinite ? durSec : 0.0
+                )
+            )
         }
 
         let digest = hasher.finalize()

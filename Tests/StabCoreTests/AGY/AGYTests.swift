@@ -4,34 +4,81 @@ import Foundation
 import Testing
 @testable import StabCore
 
-private func withTempDir(_ body: (URL) async throws -> Void) async throws {
-    let dir = FileManager.default.temporaryDirectory
-        .appendingPathComponent("StabCoreAGYTests-\(UUID().uuidString)", isDirectory: true)
-    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: dir) }
-    try await body(dir)
+private final class TestWorkspace {
+    let dir: URL
+    private var clipDirs: [URL] = []
+
+    init() throws {
+        let d = FileManager.default.temporaryDirectory
+            .appendingPathComponent("StabCoreAGYTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        self.dir = d
+    }
+
+    func makeClip(_ options: SyntheticClip.Options = SyntheticClip.Options()) throws -> URL {
+        let url = try SyntheticClip.generate(options: options)
+        clipDirs.append(url.deletingLastPathComponent())
+        return url
+    }
+
+    func cleanup() {
+        for clipDir in clipDirs {
+            try? FileManager.default.removeItem(at: clipDir)
+        }
+        try? FileManager.default.removeItem(at: dir)
+    }
 }
 
-/// Ensures Vision registration actually ran instead of crashing or silently passing when Vision lacks Metal/ANE on a VM.
+private func withWorkspace(_ body: (TestWorkspace) async throws -> Void) async throws {
+    let ws = try TestWorkspace()
+    defer { ws.cleanup() }
+    try await body(ws)
+}
+
+private final class CancellableTaskBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<AnalysisResult, Error>?
+    private var cancelRequested = false
+
+    func set(_ t: Task<AnalysisResult, Error>) {
+        lock.lock()
+        task = t
+        let shouldCancel = cancelRequested
+        lock.unlock()
+        if shouldCancel {
+            t.cancel()
+        }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelRequested = true
+        let t = task
+        lock.unlock()
+        t?.cancel()
+    }
+}
+
+/// Ensures Vision registration actually ran and produced non-identity motion (excluding frame 0 and identity cut frames).
 private func assertVisionAvailable(_ result: AnalysisResult) -> Bool {
-    let tracked = result.frames.dropFirst()
-    let allFailed = !tracked.isEmpty && tracked.allSatisfy(\.failed)
-    let reason = tracked.first(where: \.failed)?.failureReason ?? "unknown Vision error"
-    #expect(!allFailed, "Vision homographic registration failed on every frame on this machine: \(reason)")
-    return !allFailed
+    let validNonIdentity = result.frames.dropFirst().filter { !$0.failed && $0.motion != .identity }
+    let hasMotion = !validNonIdentity.isEmpty
+    let reason = result.frames.first(where: \.failed)?.failureReason
+        ?? "0 frames had failed == false with non-identity motion"
+    #expect(hasMotion, "Vision homographic registration unavailable or produced no valid motion on this machine: \(reason)")
+    return hasMotion
 }
 
 @Test func recoversKnownTranslationRotationAndScaleWithCorrectSign() async throws {
-    try await withTempDir { dir in
+    try await withWorkspace { ws in
         let expected = Similarity(
             tx: 0.015,
             ty: -0.011,
             rotation: 0.016,
             logScale: log(1.012)
         )
-        let clipURL = try SyntheticClip.generate(
-            at: dir.appendingPathComponent("motion.mov"),
-            options: SyntheticClip.Options(
+        let clipURL = try ws.makeClip(
+            SyntheticClip.Options(
                 size: CGSize(width: 640, height: 360),
                 fps: 30,
                 frameCount: 14,
@@ -42,7 +89,7 @@ private func assertVisionAvailable(_ result: AnalysisResult) -> Bool {
         let probe = try await Probe.probe(clipURL)
         let analysis = try await Analyzer.analyze(clipURL, probe: probe, longEdge: 640)
 
-        #expect(analysis.frames.count == 14)
+        try #require(analysis.frames.count == 14)
         #expect(analysis.frames[0].motion == .identity)
         #expect(analysis.detectedCuts.isEmpty)
 
@@ -69,7 +116,7 @@ private func assertVisionAvailable(_ result: AnalysisResult) -> Bool {
 }
 
 @Test func rotatedPortraitClipSwapsDisplaySizeAndRecoversDisplayMotion() async throws {
-    try await withTempDir { dir in
+    try await withWorkspace { ws in
         // Standard QuickTime 90° clockwise portrait transform for a stored 640x360 track -> 360x640 display.
         let portraitTransform = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 360, ty: 0)
         let expected = Similarity(
@@ -79,9 +126,8 @@ private func assertVisionAvailable(_ result: AnalysisResult) -> Bool {
             logScale: log(0.990)
         )
 
-        let clipURL = try SyntheticClip.generate(
-            at: dir.appendingPathComponent("portrait.mov"),
-            options: SyntheticClip.Options(
+        let clipURL = try ws.makeClip(
+            SyntheticClip.Options(
                 size: CGSize(width: 640, height: 360),
                 fps: 30,
                 frameCount: 12,
@@ -97,7 +143,7 @@ private func assertVisionAvailable(_ result: AnalysisResult) -> Bool {
         let analysis = try await Analyzer.analyze(clipURL, probe: probe, longEdge: 640)
         #expect(analysis.analysisWidth == 360)
         #expect(analysis.analysisHeight == 640)
-        #expect(analysis.frames.count == 12)
+        try #require(analysis.frames.count == 12)
 
         guard assertVisionAvailable(analysis) else { return }
 
@@ -119,13 +165,12 @@ private func assertVisionAvailable(_ result: AnalysisResult) -> Bool {
 }
 
 @Test func hardCutAtFrameKIsDetectedAndResetsShotMotion() async throws {
-    try await withTempDir { dir in
+    try await withWorkspace { ws in
         let cutFrame = 15
         let gentleDrift = Similarity(tx: 0.006, ty: 0.004, rotation: 0.003, logScale: 0)
 
-        let clipURL = try SyntheticClip.generate(
-            at: dir.appendingPathComponent("hardcut.mov"),
-            options: SyntheticClip.Options(
+        let clipURL = try ws.makeClip(
+            SyntheticClip.Options(
                 size: CGSize(width: 640, height: 360),
                 fps: 30,
                 frameCount: 30,
@@ -137,37 +182,161 @@ private func assertVisionAvailable(_ result: AnalysisResult) -> Bool {
         let probe = try await Probe.probe(clipURL)
         let analysis = try await Analyzer.analyze(clipURL, probe: probe, longEdge: 640)
 
-        #expect(analysis.frames.count == 30)
+        try #require(analysis.frames.count == 30)
         guard assertVisionAvailable(analysis) else { return }
 
-        #expect(analysis.detectedCuts.contains(cutFrame), "Expected frame \(cutFrame) in detectedCuts, got \(analysis.detectedCuts)")
+        #expect(
+            analysis.detectedCuts.contains(cutFrame),
+            "Expected frame \(cutFrame) in detectedCuts, got \(analysis.detectedCuts)"
+        )
+        try #require(analysis.frames.indices.contains(cutFrame))
         #expect(analysis.frames[cutFrame].motion == .identity)
         #expect(!analysis.frames[cutFrame].failed)
 
         // Ensure tracking recovers cleanly on the shot after the cut.
-        if cutFrame + 1 < analysis.frames.count {
-            let postCut = analysis.frames[cutFrame + 1]
-            #expect(!postCut.failed)
-            #expect(abs(postCut.motion.tx - gentleDrift.tx) < 0.006)
+        try #require(analysis.frames.indices.contains(cutFrame + 1))
+        let postCut = analysis.frames[cutFrame + 1]
+        #expect(!postCut.failed)
+        #expect(abs(postCut.motion.tx - gentleDrift.tx) < 0.006)
+    }
+}
+
+@Test func twoHardCutsAreDetectedWithAtMostTwoExtraFalsePositives() async throws {
+    try await withWorkspace { ws in
+        let cut1 = 15
+        let cut2 = 30
+        let gentleDrift = Similarity(tx: 0.006, ty: -0.004, rotation: 0.003, logScale: 0)
+
+        let clipURL = try ws.makeClip(
+            SyntheticClip.Options(
+                size: CGSize(width: 640, height: 360),
+                fps: 30,
+                frameCount: 45,
+                perFrameMotion: { _ in gentleDrift },
+                cutsAtFrames: [cut1, cut2]
+            )
+        )
+
+        let probe = try await Probe.probe(clipURL)
+        let analysis = try await Analyzer.analyze(clipURL, probe: probe, longEdge: 640)
+
+        try #require(analysis.frames.count == 45)
+        guard assertVisionAvailable(analysis) else { return }
+
+        #expect(
+            analysis.detectedCuts.contains(cut1),
+            "Expected first cut \(cut1) in detectedCuts, got \(analysis.detectedCuts)"
+        )
+        #expect(
+            analysis.detectedCuts.contains(cut2),
+            "Expected second cut \(cut2) in detectedCuts, got \(analysis.detectedCuts)"
+        )
+
+        let extraCuts = Set(analysis.detectedCuts).subtracting([cut1, cut2])
+        #expect(
+            extraCuts.count <= 2,
+            "Expected no more than 2 false-positive cuts, got \(extraCuts.sorted()) (all cuts: \(analysis.detectedCuts))"
+        )
+
+        try #require(analysis.frames.indices.contains(cut1))
+        try #require(analysis.frames.indices.contains(cut2))
+        #expect(analysis.frames[cut1].motion == .identity)
+        #expect(analysis.frames[cut2].motion == .identity)
+    }
+}
+
+@Test func cancellingAnalysisTaskThrowsCancelled() async throws {
+    try await withWorkspace { ws in
+        let clipURL = try ws.makeClip(
+            SyntheticClip.Options(
+                size: CGSize(width: 640, height: 360),
+                fps: 30,
+                frameCount: 45,
+                perFrameMotion: { _ in Similarity(tx: 0.005, ty: 0.003) }
+            )
+        )
+        let probe = try await Probe.probe(clipURL)
+
+        let box = CancellableTaskBox()
+        let task = Task<AnalysisResult, Error> {
+            try await Analyzer.analyze(clipURL, probe: probe, longEdge: 640) { progressValue in
+                if progressValue > 0 {
+                    box.cancel()
+                }
+            }
+        }
+        box.set(task)
+
+        do {
+            _ = try await task.value
+            Issue.record("Expected cancelled analysis task to throw StabilizeError.cancelled.")
+        } catch let error as StabilizeError {
+            #expect(error == .cancelled)
+        } catch {
+            Issue.record("Expected StabilizeError.cancelled, got \(error)")
         }
     }
 }
 
+@Test func downscalingMatchesRequestedLongEdgeAndDisplayAspectRatio() async throws {
+    try await withWorkspace { ws in
+        let landscapeURL = try ws.makeClip(
+            SyntheticClip.Options(
+                size: CGSize(width: 640, height: 360),
+                fps: 30,
+                frameCount: 6,
+                perFrameMotion: { _ in Similarity(tx: 0.005) }
+            )
+        )
+        let landscapeProbe = try await Probe.probe(landscapeURL)
+
+        let landscapeEven = try await Analyzer.analyze(landscapeURL, probe: landscapeProbe, longEdge: 320)
+        try #require(landscapeEven.frames.count == 6)
+        #expect(landscapeEven.analysisWidth == 320)
+        #expect(landscapeEven.analysisHeight == 180)
+
+        // Odd short-edge aspect ratio (240 * 360 / 640 = 135) exercises Core Image fallback scaling.
+        let landscapeOdd = try await Analyzer.analyze(landscapeURL, probe: landscapeProbe, longEdge: 240)
+        try #require(landscapeOdd.frames.count == 6)
+        #expect(landscapeOdd.analysisWidth == 240)
+        #expect(landscapeOdd.analysisHeight == 135)
+
+        // Portrait 90° CW (display 360x640, aspect 9:16) downscaled to longEdge 320 -> 180x320.
+        let portraitTransform = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 360, ty: 0)
+        let portraitURL = try ws.makeClip(
+            SyntheticClip.Options(
+                size: CGSize(width: 640, height: 360),
+                fps: 30,
+                frameCount: 6,
+                perFrameMotion: { _ in Similarity(ty: -0.005) },
+                preferredTransform: portraitTransform
+            )
+        )
+        let portraitProbe = try await Probe.probe(portraitURL)
+        #expect(portraitProbe.displaySize == CGSize(width: 360, height: 640))
+
+        let portraitScaled = try await Analyzer.analyze(portraitURL, probe: portraitProbe, longEdge: 320)
+        try #require(portraitScaled.frames.count == 6)
+        #expect(portraitScaled.analysisWidth == 180)
+        #expect(portraitScaled.analysisHeight == 320)
+    }
+}
+
 @Test func fingerprintIsStableAndChangesWhenFileChanges() async throws {
-    try await withTempDir { dir in
-        let clipURL = dir.appendingPathComponent("fingerprint.mov")
-        try SyntheticClip.generate(
-            at: clipURL,
-            options: SyntheticClip.Options(
+    try await withWorkspace { ws in
+        let sourceShortURL = try ws.makeClip(
+            SyntheticClip.Options(
                 size: CGSize(width: 320, height: 180),
                 fps: 30,
                 frameCount: 45,
                 perFrameMotion: { _ in Similarity(tx: 0.005) }
             )
         )
+        let workingURL = ws.dir.appendingPathComponent("fingerprint-working.mov")
+        try FileManager.default.copyItem(at: sourceShortURL, to: workingURL)
 
-        let fp1 = try await Fingerprinter.fingerprint(clipURL)
-        let fp2 = try await Fingerprinter.fingerprint(clipURL)
+        let fp1 = try await Fingerprinter.fingerprint(workingURL)
+        let fp2 = try await Fingerprinter.fingerprint(workingURL)
 
         #expect(fp1 == fp2)
         #expect(fp1.fileSize > 0)
@@ -175,10 +344,9 @@ private func assertVisionAvailable(_ result: AnalysisResult) -> Bool {
         #expect(fp1.headHash.count == 64)
         #expect(fp1.headHash == fp1.tailHash) // 1.5s clip (< 3s) hashes whole clip for both
 
-        // Overwrite with longer clip (> 3s) containing a cut so head and tail samples differ.
-        try SyntheticClip.generate(
-            at: clipURL,
-            options: SyntheticClip.Options(
+        // Replace workingURL contents with a longer clip (> 3s) containing a cut so head and tail samples differ.
+        let sourceLongURL = try ws.makeClip(
+            SyntheticClip.Options(
                 size: CGSize(width: 320, height: 180),
                 fps: 30,
                 frameCount: 120,
@@ -186,17 +354,18 @@ private func assertVisionAvailable(_ result: AnalysisResult) -> Bool {
                 cutAtFrame: 60
             )
         )
+        try Data(contentsOf: sourceLongURL).write(to: workingURL, options: .atomic)
 
-        let fpChanged = try await Fingerprinter.fingerprint(clipURL)
+        let fpChanged = try await Fingerprinter.fingerprint(workingURL)
         #expect(fpChanged != fp1)
         #expect(fpChanged.headHash != fp1.headHash)
         #expect(fpChanged.headHash != fpChanged.tailHash)
     }
 }
 
-@Test func probeRejectsNonVideoAndReportsValidClipAndAudioTracks() async throws {
-    try await withTempDir { dir in
-        let bogusURL = dir.appendingPathComponent("bogus.mov")
+@Test func probeRejectsNonVideoNonQuarterTurnAndReportsValidClipAndAudioTracks() async throws {
+    try await withWorkspace { ws in
+        let bogusURL = ws.dir.appendingPathComponent("bogus.mov")
         try Data("not a QuickTime movie".utf8).write(to: bogusURL)
 
         do {
@@ -211,9 +380,29 @@ private func assertVisionAvailable(_ result: AnalysisResult) -> Bool {
             }
         }
 
-        let validURL = try SyntheticClip.generate(
-            at: dir.appendingPathComponent("with-audio.mov"),
-            options: SyntheticClip.Options(
+        // Non-quarter-turn preferredTransform (30°) must be rejected.
+        let nonQuarterTurnURL = try ws.makeClip(
+            SyntheticClip.Options(
+                size: CGSize(width: 320, height: 180),
+                fps: 30,
+                frameCount: 6,
+                preferredTransform: CGAffineTransform(rotationAngle: .pi / 6.0)
+            )
+        )
+        do {
+            _ = try await Probe.probe(nonQuarterTurnURL)
+            Issue.record("Expected Probe.probe to reject a non-quarter-turn preferredTransform.")
+        } catch let error as StabilizeError {
+            switch error {
+            case .rejected(let reason):
+                #expect(!reason.isEmpty)
+            default:
+                Issue.record("Expected StabilizeError.rejected for non-quarter-turn transform, got \(error)")
+            }
+        }
+
+        let validURL = try ws.makeClip(
+            SyntheticClip.Options(
                 size: CGSize(width: 640, height: 360),
                 fps: 30,
                 frameCount: 30,
@@ -230,12 +419,11 @@ private func assertVisionAvailable(_ result: AnalysisResult) -> Bool {
         #expect(result.bitsPerComponent == 8)
         #expect(!result.isHDR)
 
-        #expect(result.audioTracks.count == 1)
-        if let audio = result.audioTracks.first {
-            #expect(audio.codec == "aac ")
-            #expect(audio.channels == 2)
-            #expect(audio.canPassThrough)
-            #expect(audio.note == nil)
-        }
+        try #require(result.audioTracks.count == 1)
+        let audio = try #require(result.audioTracks.first)
+        #expect(audio.codec == "aac ")
+        #expect(audio.channels == 2)
+        #expect(audio.canPassThrough)
+        #expect(audio.note == nil)
     }
 }

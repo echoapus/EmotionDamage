@@ -2,7 +2,6 @@ import AVFoundation
 import CoreGraphics
 import CoreMedia
 import Foundation
-import UniformTypeIdentifiers
 
 public enum Probe {
     private static let allowedVideoCodecs: Set<String> = [
@@ -13,6 +12,17 @@ public enum Probe {
 
     private static let proResCodecs: Set<String> = [
         "apcn", "apch", "apcs", "apco", "ap4h", "ap4x"
+    ]
+
+    private static let passthroughAudioCodecs: Set<String> = [
+        "aac ",
+        "lpcm",
+        "alac",
+        "ac-3",
+        "ec-3",
+        ".mp3",
+        "opus",
+        "flac"
     ]
 
     /// Throws `StabilizeError.rejected(reason)` for anything unsupported, with a clear reason.
@@ -46,18 +56,21 @@ public enum Probe {
         let naturalSize: CGSize
         let preferredTransform: CGAffineTransform
         let nominalFrameRateFloat: Float
+        let isDecodable: Bool
         let assetDuration: CMTime
         do {
             async let descsLoad = videoTrack.load(.formatDescriptions)
             async let sizeLoad = videoTrack.load(.naturalSize)
             async let transformLoad = videoTrack.load(.preferredTransform)
             async let fpsLoad = videoTrack.load(.nominalFrameRate)
+            async let decodableLoad = videoTrack.load(.isDecodable) // VERIFY: confirm AVAssetTrack.load(.isDecodable) async property is available on macOS 15 SDK.
             async let durationLoad = asset.load(.duration)
 
             formatDescriptions = try await descsLoad
             naturalSize = try await sizeLoad
             preferredTransform = try await transformLoad
             nominalFrameRateFloat = try await fpsLoad
+            isDecodable = try await decodableLoad
             assetDuration = try await durationLoad
         } catch {
             throw StabilizeError.rejected("Failed loading video track properties (\(error.localizedDescription)).")
@@ -71,9 +84,16 @@ public enum Probe {
             throw StabilizeError.rejected("360° spherical or fisheye footage is not supported.")
         }
 
+        let extensions = (CMFormatDescriptionGetExtensions(videoFormatDesc) as? [String: Any]) ?? [:]
         let videoCodec = fourCCString(CMFormatDescriptionGetMediaSubType(videoFormatDesc))
+        let profileDesc = describeCodecProfile(videoCodec: videoCodec, extensions: extensions)
+
         guard allowedVideoCodecs.contains(videoCodec) else {
-            throw StabilizeError.rejected("Unsupported video codec '\(videoCodec)'.")
+            throw StabilizeError.rejected("Unsupported video codec '\(videoCodec)'\(profileDesc).")
+        }
+
+        guard isDecodable else {
+            throw StabilizeError.rejected("Video track with codec '\(videoCodec)'\(profileDesc) is not decodable on this system.")
         }
 
         let nominalFrameRate = Double(nominalFrameRateFloat)
@@ -88,19 +108,38 @@ public enum Probe {
             throw StabilizeError.rejected("Clip has invalid duration (\(durationSeconds) s).")
         }
 
+        guard isQuarterTurnTransform(preferredTransform) else {
+            let angleDegrees = atan2(preferredTransform.b, preferredTransform.a) * 180.0 / .pi
+            throw StabilizeError.rejected(
+                String(
+                    format: "Unsupported track rotation/transform (angle %.2f°, matrix [%.4f, %.4f, %.4f, %.4f]); only 90° quarter-turn rotations (optionally mirrored) are supported.",
+                    angleDegrees,
+                    preferredTransform.a,
+                    preferredTransform.b,
+                    preferredTransform.c,
+                    preferredTransform.d
+                )
+            )
+        }
+
         let transformedSize = naturalSize.applying(preferredTransform)
         let displaySize = CGSize(width: abs(transformedSize.width), height: abs(transformedSize.height))
         guard displaySize.width >= 2 && displaySize.height >= 2 else {
             throw StabilizeError.rejected("Invalid video dimensions (\(displaySize.width)×\(displaySize.height)).")
         }
 
-        let extensions = (CMFormatDescriptionGetExtensions(videoFormatDesc) as? [String: Any]) ?? [:]
         let colorPrimaries = extensions[kCMFormatDescriptionExtension_ColorPrimaries as String] as? String
         let transferFunction = extensions[kCMFormatDescriptionExtension_TransferFunction as String] as? String
         let yCbCrMatrix = extensions[kCMFormatDescriptionExtension_YCbCrMatrix as String] as? String
         // VERIFY: confirm kCMFormatDescriptionExtension_{ColorPrimaries,TransferFunction,YCbCrMatrix} values match AVVideo* string constants directly on macOS 15.
 
-        let hdrTracks = (try? await asset.loadTracks(withMediaCharacteristic: .containsHDRVideo)) ?? []
+        let hdrTracks: [AVAssetTrack]
+        do {
+            hdrTracks = try await asset.loadTracks(withMediaCharacteristic: .containsHDRVideo)
+        } catch {
+            throw StabilizeError.failed("Failed loading HDR track characteristics: \(error.localizedDescription)")
+        }
+
         let isHDRTransfer = transferFunction == (kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG as String)
             || transferFunction == (kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ as String)
             || transferFunction == AVVideoTransferFunction_ITU_R_2100_HLG
@@ -109,16 +148,28 @@ public enum Probe {
 
         let bitsPerComponent = inferBitsPerComponent(
             extensions: extensions,
-            videoCodec: videoCodec,
-            isHDR: isHDR
+            videoCodec: videoCodec
         )
 
-        let rawAudioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+        let rawAudioTracks: [AVAssetTrack]
+        do {
+            rawAudioTracks = try await asset.loadTracks(withMediaType: .audio)
+        } catch {
+            throw StabilizeError.failed("Failed loading audio tracks: \(error.localizedDescription)")
+        }
+
         var audioTracks: [AudioTrackInfo] = []
         audioTracks.reserveCapacity(rawAudioTracks.count)
 
         for track in rawAudioTracks {
-            let trackDescs = (try? await track.load(.formatDescriptions)) ?? []
+            let trackDescs: [CMFormatDescription]
+            do {
+                trackDescs = try await track.load(.formatDescriptions)
+            } catch {
+                throw StabilizeError.failed(
+                    "Failed loading format descriptions for audio track \(track.trackID): \(error.localizedDescription)"
+                )
+            }
             audioTracks.append(inspectAudioTrack(trackID: track.trackID, formatDesc: trackDescs.first))
         }
 
@@ -145,9 +196,45 @@ public enum Probe {
         return false
     }
 
+    /// Returns true iff the linear part of `transform` is an exact multiple of 90° (unit-scale orthogonal, optionally mirrored).
+    static func isQuarterTurnTransform(_ transform: CGAffineTransform) -> Bool {
+        let eps: CGFloat = 1e-3
+        let a = abs(transform.a)
+        let b = abs(transform.b)
+        let c = abs(transform.c)
+        let d = abs(transform.d)
+
+        let isEvenQuarterTurn = b <= eps && c <= eps && abs(a - 1.0) <= eps && abs(d - 1.0) <= eps
+        let isOddQuarterTurn = a <= eps && d <= eps && abs(b - 1.0) <= eps && abs(c - 1.0) <= eps
+        return isEvenQuarterTurn || isOddQuarterTurn
+    }
+
     // MARK: - Private Helpers
 
-    private static func inferBitsPerComponent(extensions: [String: Any], videoCodec: String, isHDR: Bool) -> Int {
+    private static func describeCodecProfile(videoCodec: String, extensions: [String: Any]) -> String {
+        var parts: [String] = []
+        if let formatName = extensions[kCMFormatDescriptionExtension_FormatName as String] as? String,
+           !formatName.isEmpty {
+            parts.append(formatName)
+        }
+        if let atoms = extensions[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms as String] as? [String: Any] {
+            if (videoCodec == "hvc1" || videoCodec == "hev1"),
+               let hvcC = atoms["hvcC"] as? Data,
+               hvcC.count >= 2 {
+                let profileIDC = hvcC[hvcC.startIndex + 1] & 0x1F
+                parts.append("HEVC profile \(profileIDC)")
+            } else if videoCodec == "avc1",
+                      let avcC = atoms["avcC"] as? Data,
+                      avcC.count >= 2 {
+                let profileIDC = avcC[avcC.startIndex + 1]
+                parts.append("AVC profile \(profileIDC)")
+            }
+        }
+        guard !parts.isEmpty else { return "" }
+        return " (\(parts.joined(separator: ", ")))"
+    }
+
+    private static func inferBitsPerComponent(extensions: [String: Any], videoCodec: String) -> Int {
         if let number = extensions[kCMFormatDescriptionExtension_BitsPerComponent as String] as? NSNumber,
            number.intValue > 0 {
             return number.intValue
@@ -156,28 +243,78 @@ public enum Probe {
             return 10
         }
         if videoCodec == "hvc1" || videoCodec == "hev1" {
-            if isHDR || isHEVCMain10(extensions: extensions) {
-                return 10
+            if let bitDepth = hevcBitDepth(extensions: extensions) {
+                return bitDepth
             }
+        }
+        if videoCodec == "avc1", isAVC10BitProfile(extensions: extensions) {
+            return 10
         }
         return 8
     }
 
-    private static func isHEVCMain10(extensions: [String: Any]) -> Bool {
+    private static func hevcBitDepth(extensions: [String: Any]) -> Int? {
         guard let atoms = extensions[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms as String] as? [String: Any],
               let hvcC = atoms["hvcC"] as? Data,
               hvcC.count >= 2 else {
-            return false
+            return nil
+        }
+        if hvcC.count > 17 {
+            let bitDepthLuma = 8 + Int(hvcC[hvcC.startIndex + 17] & 0x07)
+            if bitDepthLuma >= 10 {
+                return 10
+            }
         }
         let profileIDC = hvcC[hvcC.startIndex + 1] & 0x1F
         if profileIDC == 2 {
+            return 10
+        }
+        if hvcC.count >= 3 {
+            // Main 10 compatibility flag is bit 2 counting from MSB of byte 2 (0x20).
+            let compatByte0 = hvcC[hvcC.startIndex + 2]
+            if (compatByte0 & 0x20) != 0 && profileIDC == 0 {
+                return 10
+            }
+        }
+        return nil
+    }
+
+    private static func isAVC10BitProfile(extensions: [String: Any]) -> Bool {
+        guard let atoms = extensions[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms as String] as? [String: Any],
+              let avcC = atoms["avcC"] as? Data,
+              avcC.count >= 7 else {
+            return false
+        }
+        let base = avcC.startIndex
+        let profileIDC = avcC[base + 1]
+        if profileIDC == 110 {
             return true
         }
-        if hvcC.count > 17 {
-            let bitDepthLumaMinus8 = hvcC[hvcC.startIndex + 17] & 0x07
-            return bitDepthLumaMinus8 >= 2
+        guard profileIDC == 100 || profileIDC == 122 || profileIDC == 144 || profileIDC == 244 else {
+            return false
         }
-        return false
+        var cursor = 5
+        let numSPS = Int(avcC[base + cursor] & 0x1F)
+        cursor += 1
+        for _ in 0..<numSPS {
+            guard cursor + 2 <= avcC.count else { return false }
+            let len = (Int(avcC[base + cursor]) << 8) | Int(avcC[base + cursor + 1])
+            cursor += 2 + len
+            guard cursor <= avcC.count else { return false }
+        }
+        guard cursor < avcC.count else { return false }
+        let numPPS = Int(avcC[base + cursor])
+        cursor += 1
+        for _ in 0..<numPPS {
+            guard cursor + 2 <= avcC.count else { return false }
+            let len = (Int(avcC[base + cursor]) << 8) | Int(avcC[base + cursor + 1])
+            cursor += 2 + len
+            guard cursor <= avcC.count else { return false }
+        }
+        // Trailer: byte 0 = chroma_format, byte 1 = bit_depth_luma_minus8 (low 3 bits).
+        guard cursor + 2 <= avcC.count else { return false }
+        let bitDepthLumaMinus8 = avcC[base + cursor + 1] & 0x07
+        return bitDepthLumaMinus8 >= 2
     }
 
     private static func inspectAudioTrack(trackID: Int32, formatDesc: CMFormatDescription?) -> AudioTrackInfo {
@@ -187,7 +324,7 @@ public enum Probe {
                 codec: "????",
                 channels: 0,
                 canPassThrough: false,
-                note: "Audio track has no format description."
+                note: "audio codec ???? cannot be passed through"
             )
         }
 
@@ -199,39 +336,12 @@ public enum Probe {
             channels = Int(asbdPtr.pointee.mChannelsPerFrame)
         }
         if channels == 0 {
-            var layoutSize = 0
-            if let layoutPtr = CMAudioFormatDescriptionGetChannelLayout(formatDesc, sizeOut: &layoutSize),
-               layoutSize > 0 {
-                let tag = layoutPtr.pointee.mChannelLayoutTag
-                if tag == kAudioChannelLayoutTag_UseChannelDescriptions {
-                    channels = Int(layoutPtr.pointee.mNumberChannelDescriptions)
-                } else if tag == kAudioChannelLayoutTag_UseChannelBitmap {
-                    channels = Int(layoutPtr.pointee.mChannelBitmap.rawValue.nonzeroBitCount)
-                } else {
-                    channels = Int(tag & 0xFFFF)
-                }
-            }
+            let audioFormat = AVAudioFormat(cmAudioFormatDescription: formatDesc) // VERIFY: confirm AVAudioFormat(cmAudioFormatDescription:) initializer signature via import AVFoundation on macOS 15 SDK.
+            channels = Int(audioFormat.channelCount)
         }
 
-        let canPass: Bool
-        var note: String? = nil
-        do {
-            let probeWriter = try AVAssetWriter(contentType: UTType.quickTimeMovie) // VERIFY: confirm AVAssetWriter(contentType: .quickTimeMovie).canAdd with sourceFormatHint validates passthrough compatibility without an outputURL on macOS 15.
-            let passthroughInput = AVAssetWriterInput(
-                mediaType: .audio,
-                outputSettings: nil,
-                sourceFormatHint: formatDesc
-            )
-            if probeWriter.canAdd(passthroughInput) {
-                canPass = true
-            } else {
-                canPass = false
-                note = "QuickTime Movie container does not support passthrough for audio codec '\(codec)'."
-            }
-        } catch {
-            canPass = false
-            note = "Could not verify QuickTime audio passthrough (\(error.localizedDescription))."
-        }
+        let canPass = passthroughAudioCodecs.contains(codec)
+        let note: String? = canPass ? nil : "audio codec \(codec) cannot be passed through"
 
         return AudioTrackInfo(
             trackID: trackID,
