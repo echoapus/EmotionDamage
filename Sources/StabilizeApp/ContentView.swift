@@ -29,11 +29,11 @@ struct ContentView: View {
         ) { result in
             switch result {
             case .success(let urls):
-                if let url = urls.first {
-                    model.open(url)
-                }
+                guard !model.isBusy, let url = urls.first else { return }
+                model.open(url)
             case .failure(let error):
-                model.errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                guard !model.isBusy else { return }
+                model.errorMessage = AppModel.errorText(for: error)
             }
         }
     }
@@ -74,22 +74,27 @@ struct ContentView: View {
             .background(
                 RoundedRectangle(cornerRadius: 8)
                     .strokeBorder(
-                        isDropTargeted ? Color.accentColor : Color.secondary.opacity(0.35),
-                        lineWidth: isDropTargeted ? 2 : 1
+                        (isDropTargeted && !model.isBusy) ? Color.accentColor : Color.secondary.opacity(0.35),
+                        lineWidth: (isDropTargeted && !model.isBusy) ? 2 : 1
                     )
             )
             // VERIFY: confirm .dropDestination(for: URL.self, action:isTargeted:) delivers Finder file URLs in an SPM macOS 15 executable.
             .dropDestination(
                 for: URL.self,
                 action: { urls, _ in
-                    guard let first = urls.first else { return false }
+                    guard !model.isBusy, let first = urls.first else { return false }
                     model.open(first)
                     return true
                 },
                 isTargeted: { targeted in
-                    isDropTargeted = targeted
+                    isDropTargeted = targeted && !model.isBusy
                 }
             )
+            .onChange(of: model.isBusy) { _, busy in
+                if busy {
+                    isDropTargeted = false
+                }
+            }
 
             analyzeControl
         }
@@ -205,6 +210,7 @@ struct ContentView: View {
                                     Button("Remove cut") {
                                         model.removeCut(cutFrame)
                                     }
+                                    .disabled(model.isBusy)
                                 }
                             }
                         }

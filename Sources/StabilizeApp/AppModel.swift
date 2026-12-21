@@ -13,6 +13,12 @@ final class AppModel: ObservableObject {
         case exporting(Double)
     }
 
+    private struct CompositionSignature: Equatable {
+        let sourceGeneration: UInt64
+        let sidecar: Sidecar
+        let settings: StabilizationSettings
+    }
+
     private let settingsStore: SettingsStore
 
     @Published private(set) var sourceURL: URL?
@@ -23,7 +29,7 @@ final class AppModel: ObservableObject {
             guard settings != oldValue else { return }
             settingsStore.save(settings)
             if sidecar != nil && probe != nil {
-                replan(debounceComposition: true)
+                replan(debounce: true)
             }
         }
     }
@@ -42,7 +48,11 @@ final class AppModel: ObservableObject {
     @Published var showStabilized: Bool = false {
         didSet {
             guard showStabilized != oldValue else { return }
-            applyCompositionToPlayer()
+            if showStabilized && stabilizedComposition == nil && replanTask == nil && sidecar != nil && probe != nil {
+                replan(debounce: false)
+            } else {
+                applyCompositionToPlayer()
+            }
         }
     }
 
@@ -50,13 +60,15 @@ final class AppModel: ObservableObject {
 
     private var playerItem: AVPlayerItem?
     private var stabilizedComposition: AVVideoComposition?
+    private var appliedCompositionSignature: CompositionSignature?
     private var fingerprint: Fingerprint?
     private var securityScopedURL: URL?
 
+    private var sourceGeneration: UInt64 = 0
     private var activeTask: Task<Void, Never>?
-    private var activeTaskToken: UInt64 = 0
-    private var compositionTask: Task<Void, Never>?
-    private var compositionToken: UInt64 = 0
+    private var operationGeneration: UInt64 = 0
+    private var replanTask: Task<Void, Never>?
+    private var replanGeneration: UInt64 = 0
 
     init(settingsStore: SettingsStore = SettingsStore()) {
         self.settingsStore = settingsStore
@@ -89,18 +101,20 @@ final class AppModel: ObservableObject {
     // MARK: - Open & Analyze
 
     func open(_ url: URL) {
-        activeTaskToken &+= 1
+        sourceGeneration &+= 1
+        operationGeneration &+= 1
         activeTask?.cancel()
         activeTask = nil
 
-        compositionToken &+= 1
-        compositionTask?.cancel()
-        compositionTask = nil
+        replanGeneration &+= 1
+        replanTask?.cancel()
+        replanTask = nil
 
         player.pause()
         player.replaceCurrentItem(with: nil)
         playerItem = nil
         stabilizedComposition = nil
+        appliedCompositionSignature = nil
 
         if let previousScoped = securityScopedURL {
             previousScoped.stopAccessingSecurityScopedResource()
@@ -122,14 +136,34 @@ final class AppModel: ObservableObject {
         showStabilized = false
         phase = .idle
 
-        let token = activeTaskToken
+        let srcGen = sourceGeneration
+        let opGen = operationGeneration
         activeTask = Task { [weak self] in
             do {
                 let probeResult = try await Probe.probe(url)
                 try Task.checkCancellation()
+                guard let self, self.sourceGeneration == srcGen, self.operationGeneration == opGen else {
+                    return
+                }
+
                 let fp = try await Fingerprinter.fingerprint(url)
                 try Task.checkCancellation()
-                guard let self, self.activeTaskToken == token else { return }
+                guard self.sourceGeneration == srcGen, self.operationGeneration == opGen else {
+                    return
+                }
+
+                let loadTask = Task.detached(priority: .userInitiated) {
+                    SidecarStore.load(for: url, expecting: fp)
+                }
+                let existing = await withTaskCancellationHandler {
+                    await loadTask.value
+                } onCancel: {
+                    loadTask.cancel()
+                }
+                try Task.checkCancellation()
+                guard self.sourceGeneration == srcGen, self.operationGeneration == opGen else {
+                    return
+                }
 
                 let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
                 let item = AVPlayerItem(asset: asset)
@@ -139,18 +173,20 @@ final class AppModel: ObservableObject {
                 self.probe = probeResult
                 self.fingerprint = fp
 
-                if let existing = SidecarStore.load(for: url, expecting: fp) {
+                if let existing {
                     self.sidecar = existing
                     self.reusedSidecar = true
-                    self.showStabilized = true
                     self.phase = .ready
-                    self.replan(debounceComposition: false)
+                    self.replan(debounce: false)
+                    self.showStabilized = true
                 } else {
                     self.showStabilized = false
                     self.phase = .idle
                 }
             } catch {
-                guard let self, self.activeTaskToken == token else { return }
+                guard let self, self.sourceGeneration == srcGen, self.operationGeneration == opGen else {
+                    return
+                }
                 if Self.isCancellation(error) { return }
                 self.resetRejectedSelection()
                 self.errorMessage = Self.errorText(for: error)
@@ -161,23 +197,31 @@ final class AppModel: ObservableObject {
     func analyze() {
         guard !isBusy, let url = sourceURL, let probe = probe else { return }
 
-        compositionToken &+= 1
-        compositionTask?.cancel()
-        compositionTask = nil
+        replanGeneration &+= 1
+        replanTask?.cancel()
+        replanTask = nil
 
         errorMessage = nil
         exportedURL = nil
         reusedSidecar = false
         phase = .analyzing(0)
 
-        activeTaskToken &+= 1
-        let token = activeTaskToken
+        operationGeneration &+= 1
+        let srcGen = sourceGeneration
+        let opGen = operationGeneration
         let cachedFingerprint = fingerprint
 
         let progressHandler = Self.throttledProgress { [weak self] fraction in
-            guard let self, self.activeTaskToken == token else { return }
-            if case .analyzing = self.phase {
-                self.phase = .analyzing(fraction)
+            guard let self,
+                  self.sourceGeneration == srcGen,
+                  self.operationGeneration == opGen,
+                  self.sourceURL == url else {
+                return
+            }
+            if case .analyzing(let current) = self.phase, fraction >= current {
+                if fraction > current {
+                    self.phase = .analyzing(fraction)
+                }
             }
         }
 
@@ -190,6 +234,12 @@ final class AppModel: ObservableObject {
                     fp = try await Fingerprinter.fingerprint(url)
                 }
                 try Task.checkCancellation()
+                guard let self,
+                      self.sourceGeneration == srcGen,
+                      self.operationGeneration == opGen,
+                      self.sourceURL == url else {
+                    return
+                }
 
                 let analysis = try await Analyzer.analyze(
                     url,
@@ -198,43 +248,66 @@ final class AppModel: ObservableObject {
                     progress: progressHandler
                 )
                 try Task.checkCancellation()
+                guard self.sourceGeneration == srcGen,
+                      self.operationGeneration == opGen,
+                      self.sourceURL == url else {
+                    return
+                }
 
+                let newFrameCount = analysis.frames.count
+                let preservedAdded = (self.sidecar?.cutsAdded ?? []).filter { $0 >= 1 && $0 < newFrameCount }
+                let preservedRemoved = (self.sidecar?.cutsRemoved ?? []).filter { $0 >= 1 && $0 < newFrameCount }
                 let builtSidecar = Sidecar(
                     fingerprint: fp,
                     analysis: analysis,
-                    nominalFrameRate: probe.nominalFrameRate
+                    nominalFrameRate: probe.nominalFrameRate,
+                    cutsAdded: preservedAdded,
+                    cutsRemoved: preservedRemoved
                 )
-                _ = try SidecarStore.save(builtSidecar, for: url)
 
-                guard let self, self.activeTaskToken == token else { return }
+                let saveTask = Task.detached(priority: .userInitiated) {
+                    try SidecarStore.save(builtSidecar, for: url)
+                }
+                _ = try await withTaskCancellationHandler {
+                    try await saveTask.value
+                } onCancel: {
+                    saveTask.cancel()
+                }
+                try Task.checkCancellation()
+
+                guard self.sourceGeneration == srcGen,
+                      self.operationGeneration == opGen,
+                      self.sourceURL == url else {
+                    return
+                }
+
                 self.fingerprint = fp
                 self.sidecar = builtSidecar
-                self.showStabilized = true
+                self.stabilizedComposition = nil
+                self.appliedCompositionSignature = nil
                 self.phase = .ready
-                self.replan(debounceComposition: false)
+                self.replan(debounce: false)
+                self.showStabilized = true
             } catch {
-                guard let self, self.activeTaskToken == token else { return }
-                self.phase = self.sidecar != nil ? .ready : .idle
-                if !Self.isCancellation(error) {
-                    self.errorMessage = Self.errorText(for: error)
+                guard let self,
+                      self.sourceGeneration == srcGen,
+                      self.operationGeneration == opGen,
+                      self.sourceURL == url else {
+                    return
                 }
+                self.restorePreviewAfterAnalysisEnd(error: error)
             }
         }
     }
 
     func cancel() {
-        activeTaskToken &+= 1
+        operationGeneration &+= 1
         activeTask?.cancel()
         activeTask = nil
 
         switch phase {
         case .analyzing:
-            if sidecar != nil {
-                phase = .ready
-                replan(debounceComposition: false)
-            } else {
-                phase = .idle
-            }
+            restorePreviewAfterAnalysisEnd(error: nil)
         case .exporting:
             phase = sidecar != nil ? .ready : .idle
         case .idle, .ready:
@@ -262,7 +335,7 @@ final class AppModel: ObservableObject {
         }
         errorMessage = nil
         sidecar = updated
-        replan(debounceComposition: false)
+        replan(debounce: false)
     }
 
     func removeCut(_ frame: Int) {
@@ -277,12 +350,12 @@ final class AppModel: ObservableObject {
         }
         errorMessage = nil
         sidecar = updated
-        replan(debounceComposition: false)
+        replan(debounce: false)
     }
 
     func seek(toFrame frame: Int) {
         guard let sidecar, sidecar.frames.indices.contains(frame) else { return }
-        let target = CMTime(seconds: sidecar.frames[frame].time, preferredTimescale: 600)
+        let target = CMTime(seconds: sidecar.frames[frame].time, preferredTimescale: 1_000_000)
         player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
@@ -297,8 +370,7 @@ final class AppModel: ObservableObject {
         guard !isBusy,
               let url = sourceURL,
               let probe = probe,
-              let sidecar = sidecar,
-              let plan = plan else {
+              let sidecar = sidecar else {
             return
         }
 
@@ -308,30 +380,69 @@ final class AppModel: ObservableObject {
         exportedURL = nil
         phase = .exporting(0)
 
-        activeTaskToken &+= 1
-        let token = activeTaskToken
+        operationGeneration &+= 1
+        let srcGen = sourceGeneration
+        let opGen = operationGeneration
         let selectedCodec = codec
-        let selectedResampling = settings.resampling
-        let times = sidecar.frames.map(\.time)
+        let settingsSnapshot = settings
+        let framesSnapshot = sidecar.frames
+        let cutsSnapshot = sidecar.effectiveCuts
+        let frameRateSnapshot = sidecar.nominalFrameRate
+        let aspectRatio = Double(probe.displaySize.width / max(1.0, probe.displaySize.height))
+        let times = framesSnapshot.map(\.time)
 
         let progressHandler = Self.throttledProgress { [weak self] fraction in
-            guard let self, self.activeTaskToken == token else { return }
-            if case .exporting = self.phase {
-                self.phase = .exporting(fraction)
+            guard let self,
+                  self.sourceGeneration == srcGen,
+                  self.operationGeneration == opGen,
+                  self.sourceURL == url else {
+                return
+            }
+            if case .exporting(let current) = self.phase, fraction >= current {
+                if fraction > current {
+                    self.phase = .exporting(fraction)
+                }
             }
         }
 
         activeTask = Task { [weak self] in
             do {
+                let planTask = Task.detached(priority: .userInitiated) {
+                    TrajectoryPlanner.plan(
+                        frames: framesSnapshot,
+                        cuts: cutsSnapshot,
+                        frameRate: frameRateSnapshot,
+                        aspectRatio: aspectRatio,
+                        settings: settingsSnapshot
+                    )
+                }
+                let exportPlan = await withTaskCancellationHandler {
+                    await planTask.value
+                } onCancel: {
+                    planTask.cancel()
+                }
+                try Task.checkCancellation()
+                guard let self,
+                      self.sourceGeneration == srcGen,
+                      self.operationGeneration == opGen,
+                      self.sourceURL == url else {
+                    return
+                }
+
                 let exportAsset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
                 let composition = try await StabilizationComposition.make(
                     asset: exportAsset,
                     probe: probe,
                     times: times,
-                    plan: plan,
-                    resampling: selectedResampling
+                    plan: exportPlan,
+                    resampling: settingsSnapshot.resampling
                 )
                 try Task.checkCancellation()
+                guard self.sourceGeneration == srcGen,
+                      self.operationGeneration == opGen,
+                      self.sourceURL == url else {
+                    return
+                }
 
                 try await Exporter.export(
                     source: url,
@@ -341,13 +452,23 @@ final class AppModel: ObservableObject {
                     to: destination,
                     progress: progressHandler
                 )
+                try Task.checkCancellation()
 
-                guard let self, self.activeTaskToken == token else { return }
+                guard self.sourceGeneration == srcGen,
+                      self.operationGeneration == opGen,
+                      self.sourceURL == url else {
+                    return
+                }
                 self.phase = .ready
                 self.exportedURL = destination
             } catch {
-                guard let self, self.activeTaskToken == token else { return }
-                self.phase = .ready
+                guard let self,
+                      self.sourceGeneration == srcGen,
+                      self.operationGeneration == opGen,
+                      self.sourceURL == url else {
+                    return
+                }
+                self.phase = self.sidecar != nil ? .ready : .idle
                 if !Self.isCancellation(error) {
                     self.errorMessage = Self.errorText(for: error)
                 }
@@ -357,53 +478,139 @@ final class AppModel: ObservableObject {
 
     // MARK: - Planning & Preview Composition
 
-    private func replan(debounceComposition: Bool) {
-        guard let sidecar, let probe else { return }
+    private func replan(debounce: Bool) {
+        replanGeneration &+= 1
+        replanTask?.cancel()
+        replanTask = nil
+
+        guard let sidecar, let probe, let currentURL = sourceURL else { return }
+
+        let reqGen = replanGeneration
+        let srcGen = sourceGeneration
+        let sidecarSnapshot = sidecar
+        let probeSnapshot = probe
+        let settingsSnapshot = settings
+        let framesSnapshot = sidecar.frames
+        let cutsSnapshot = sidecar.effectiveCuts
+        let frameRateSnapshot = sidecar.nominalFrameRate
         let aspectRatio = Double(probe.displaySize.width / max(1.0, probe.displaySize.height))
-        let newPlan = TrajectoryPlanner.plan(
-            frames: sidecar.frames,
-            cuts: sidecar.effectiveCuts,
-            frameRate: sidecar.nominalFrameRate,
-            aspectRatio: aspectRatio,
-            settings: settings
-        )
-        plan = newPlan
-        reportText = AnalysisReport.text(sidecar: sidecar, plan: newPlan, settings: settings)
+        let fallbackAsset = playerItem?.asset
 
-        compositionToken &+= 1
-        compositionTask?.cancel()
-        guard let item = playerItem else { return }
-
-        let token = compositionToken
-        let asset = item.asset
-        let times = sidecar.frames.map(\.time)
-        let selectedResampling = settings.resampling
-
-        compositionTask = Task { [weak self] in
+        replanTask = Task { [weak self] in
             do {
-                if debounceComposition {
+                if debounce {
                     try await Task.sleep(nanoseconds: 200_000_000)
                 }
                 try Task.checkCancellation()
 
+                let computeTask = Task.detached(priority: .userInitiated) { () -> (CorrectionPlan, String) in
+                    let computedPlan = TrajectoryPlanner.plan(
+                        frames: framesSnapshot,
+                        cuts: cutsSnapshot,
+                        frameRate: frameRateSnapshot,
+                        aspectRatio: aspectRatio,
+                        settings: settingsSnapshot
+                    )
+                    let computedReport = AnalysisReport.text(
+                        sidecar: sidecarSnapshot,
+                        plan: computedPlan,
+                        settings: settingsSnapshot
+                    )
+                    return (computedPlan, computedReport)
+                }
+                let (newPlan, newReport) = await withTaskCancellationHandler {
+                    await computeTask.value
+                } onCancel: {
+                    computeTask.cancel()
+                }
+                try Task.checkCancellation()
+
+                guard let self,
+                      self.replanGeneration == reqGen,
+                      self.sourceGeneration == srcGen,
+                      self.sourceURL == currentURL else {
+                    return
+                }
+
+                self.plan = newPlan
+                self.reportText = newReport
+
+                guard let asset = self.playerItem?.asset ?? fallbackAsset else {
+                    self.replanTask = nil
+                    return
+                }
+
+                let times = framesSnapshot.map(\.time)
                 let builtComposition = try await StabilizationComposition.make(
                     asset: asset,
-                    probe: probe,
+                    probe: probeSnapshot,
                     times: times,
                     plan: newPlan,
-                    resampling: selectedResampling
+                    resampling: settingsSnapshot.resampling
                 )
                 try Task.checkCancellation()
 
-                guard let self, self.compositionToken == token else { return }
+                guard self.replanGeneration == reqGen,
+                      self.sourceGeneration == srcGen,
+                      self.sourceURL == currentURL else {
+                    return
+                }
+
+                self.replanTask = nil
                 self.stabilizedComposition = builtComposition
+                self.appliedCompositionSignature = CompositionSignature(
+                    sourceGeneration: srcGen,
+                    sidecar: sidecarSnapshot,
+                    settings: settingsSnapshot
+                )
                 self.applyCompositionToPlayer()
             } catch {
-                guard let self, self.compositionToken == token else { return }
-                if !Self.isCancellation(error) {
-                    self.errorMessage = Self.errorText(for: error)
+                guard let self,
+                      self.replanGeneration == reqGen,
+                      self.sourceGeneration == srcGen,
+                      self.sourceURL == currentURL else {
+                    return
                 }
+                self.replanTask = nil
+                if Self.isCancellation(error) { return }
+                self.clearCompositionAndFallbackToBefore(error: error)
             }
+        }
+    }
+
+    private func restorePreviewAfterAnalysisEnd(error: Error?) {
+        if let error, !Self.isCancellation(error) {
+            errorMessage = Self.errorText(for: error)
+        }
+        if let sidecar, probe != nil {
+            phase = .ready
+            let expectedSignature = CompositionSignature(
+                sourceGeneration: sourceGeneration,
+                sidecar: sidecar,
+                settings: settings
+            )
+            if appliedCompositionSignature != expectedSignature {
+                stabilizedComposition = nil
+                playerItem?.videoComposition = nil
+            }
+            replan(debounce: false)
+        } else {
+            phase = .idle
+            clearCompositionAndFallbackToBefore(error: nil)
+        }
+    }
+
+    private func clearCompositionAndFallbackToBefore(error: Error?) {
+        stabilizedComposition = nil
+        appliedCompositionSignature = nil
+        if showStabilized {
+            showStabilized = false
+        } else {
+            applyCompositionToPlayer()
+        }
+        playerItem?.videoComposition = nil
+        if let error {
+            errorMessage = Self.errorText(for: error)
         }
     }
 
@@ -432,10 +639,16 @@ final class AppModel: ObservableObject {
     }
 
     private func resetRejectedSelection() {
+        sourceGeneration &+= 1
+        replanGeneration &+= 1
+        replanTask?.cancel()
+        replanTask = nil
+
         player.pause()
         player.replaceCurrentItem(with: nil)
         playerItem = nil
         stabilizedComposition = nil
+        appliedCompositionSignature = nil
         if let scoped = securityScopedURL {
             scoped.stopAccessingSecurityScopedResource()
             securityScopedURL = nil
@@ -459,32 +672,36 @@ final class AppModel: ObservableObject {
         return false
     }
 
-    nonisolated private static func errorText(for error: Error) -> String {
-        if let localized = error as? LocalizedError, let desc = localized.errorDescription, !desc.isEmpty {
-            return desc
+    nonisolated static func errorText(for error: Error) -> String {
+        if let stabError = error as? StabilizeError {
+            return stabError.errorDescription ?? error.localizedDescription
         }
-        return String(describing: error)
+        return error.localizedDescription
     }
 
     nonisolated private static func throttledProgress(
         onUpdate: @escaping @MainActor @Sendable (Double) -> Void
     ) -> @Sendable (Double) -> Void {
-        final class ThrottleBox: @unchecked Sendable {
+        final class ProgressState: @unchecked Sendable {
             let lock = NSLock()
-            var lastReported: Double = -1
+            var lastDispatched: Double = -1
+            var lastShownOnMain: Double = -1
         }
-        let box = ThrottleBox()
+        let state = ProgressState()
         return { fraction in
             let clamped = min(1.0, max(0.0, fraction))
             var shouldDispatch = false
-            box.lock.lock()
-            if box.lastReported < 0 || clamped >= 1.0 || abs(clamped - box.lastReported) >= 0.005 {
-                box.lastReported = clamped
+            state.lock.lock()
+            if clamped >= state.lastDispatched &&
+               (state.lastDispatched < 0 || clamped >= 1.0 || (clamped - state.lastDispatched) >= 0.005) {
+                state.lastDispatched = clamped
                 shouldDispatch = true
             }
-            box.lock.unlock()
+            state.lock.unlock()
             guard shouldDispatch else { return }
             Task { @MainActor in
+                guard clamped > state.lastShownOnMain else { return }
+                state.lastShownOnMain = clamped
                 onUpdate(clamped)
             }
         }

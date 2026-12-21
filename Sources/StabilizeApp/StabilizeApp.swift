@@ -7,7 +7,7 @@ struct StabilizeApp: App {
     @StateObject private var model = AppModel()
 
     var body: some Scene {
-        WindowGroup("Stabilize") {
+        Window("Stabilize", id: "main") {
             ContentView(model: model)
                 .frame(minWidth: 640, minHeight: 560)
         }
