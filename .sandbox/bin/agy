@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# PATH shim: run the real agy inside run.sh. Access comes from ED_SANDBOX (rw|ro, default ro).
+# agy's own --sandbox is dropped; the outer sandbox does the confining.
+args=(); for a in "$@"; do [ "$a" = --sandbox ] || args+=("$a"); done
+exec "$(dirname "$0")/../run.sh" "$PWD" "${ED_SANDBOX:-ro}" "$HOME/.local/bin/agy" "${args[@]}"

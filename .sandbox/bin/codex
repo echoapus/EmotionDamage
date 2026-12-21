@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# PATH shim: run the real codex inside run.sh. Access comes from ED_SANDBOX (rw|ro, default ro).
+# Codex's own sandbox cannot start inside bwrap, so --sandbox is forced to danger-full-access;
+# the outer sandbox does the confining.
+args=(); while [ $# -gt 0 ]; do
+  case "$1" in -s|--sandbox) args+=("$1" danger-full-access); shift 2;; *) args+=("$1"); shift;; esac
+done
+exec "$(dirname "$0")/../run.sh" "$PWD" "${ED_SANDBOX:-ro}" "$HOME/.local/bin/codex" "${args[@]}"

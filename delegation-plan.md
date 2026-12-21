@@ -105,25 +105,28 @@ Tests/StabCoreTests/
 
 **問題**：cc-suite 會把 AGY 的 `workspace-write` 轉成 `--dangerously-skip-permissions`，等於沒有檔案系統沙盒，而且以 root 執行。Codex 的沙盒只限制寫入，不限制讀取。cc-suite 的工作紀錄預設寫在專案外（`~/.claude/plugins/data/...`）。
 
-**做法**（還沒實作，也還沒測試）：
+**做法（已實作並測試，2026-12-21）**：`.sandbox/`
 
-| 項目 | 做法 |
+| 檔案 | 作用 |
 |---|---|
-| worktree | 放在 `.worktrees/codex`、`.worktrees/agy`，都在專案內 |
-| cc-suite 工作紀錄 | 呼叫 runner 時設 `CLAUDE_PLUGIN_DATA=<專案>/.agent-state` |
-| AGY 與 Codex 本身 | 專案內放一個包裝腳本 `.sandbox/bin/agy`（Codex 同理），放在 PATH 最前面。runner 照常呼叫 `agy`，實際上會經過 `bwrap`（本機已有 `/usr/bin/bwrap`）啟動：整個檔案系統唯讀，只有該 agent 自己的 worktree 可寫，`/tmp` 是用完即丟的私有空間 |
-| gh 憑證 | **不移動、不修改**。只在沙盒內用空的掛載蓋住 `~/.config/gh`、`~/.ssh`、`~/.claude`，所以 agent 看不到；沙盒外的檔案完全不變 |
-| Codex 額外設定 | 再加上 Codex 自己的沙盒，並關掉 `/tmp` 寫入（`sandbox_workspace_write.exclude_slash_tmp=true`），網路維持預設關閉 |
-| Claude 自己 | 也只寫專案資料夾，不使用專案外的暫存目錄。push 到 GitHub 是網路動作，照 §8 的授權進行 |
+| `run.sh` | 用 `bwrap` 啟動指令：整個檔案系統唯讀；`$HOME` 換成空白（gh、ssh、Claude 憑證看不到，但原檔不動）；只放回 `~/.local/bin`、`~/.gitconfig`（唯讀）和 LLM 的 `~/.gemini`、`~/.config/antigravity`、`~/.codex`（可寫）；`rw` 只允許 `.worktrees/` 底下；沒有網路，只能走代理 |
+| `proxy.py` | 在沙盒外執行，透過 `.agent-state/proxy.sock` 只放行 `*.googleapis.com`、`*.google.com`、`*.openai.com`、`*.chatgpt.com` 的 443 連線，每次決定都記到 `.agent-state/proxy.log` |
+| `bin/codex`、`bin/agy` | 放在 PATH 最前面，cc-suite runner 不用改。讀寫由 `ED_SANDBOX=rw|ro` 決定，預設唯讀。agent 自己的沙盒參數會被拿掉（沙盒內無法再開沙盒），限制全由外層負責 |
 
-**LLM 例外（已同意）**：沙盒內只開放 `~/.gemini`、`~/.codex` 可寫，其他一律唯讀。
+呼叫方式：先在背景跑 `python3 -I .sandbox/proxy.py serve`，再以
+`PATH=<專案>/.sandbox/bin:$PATH CLAUDE_PLUGIN_DATA=<專案>/.agent-state ED_SANDBOX=rw|ro` 在 worktree 內呼叫 runner。
 
-**網路**：
-- Codex：它的沙盒預設就禁止 agent 執行的指令連網，只有 Codex 自己能連到 OpenAI。
-- AGY：AGY 本身要連到 Gemini，而它執行的指令和它在同一個網路環境裡，`bwrap` 無法只放行特定網域。要真正做到「只有 LLM 能出去」，做法是讓 AGY 跑在沒有網路的沙盒裡（`--unshare-net`），由專案內的一個小代理程式，透過 unix socket 只轉送到 Gemini 的網域。這要先測試才知道 AGY 能不能走代理。
-- 在代理做好之前，AGY 只做唯讀審查，不寫碼。
+**測試結果**：
+- 沙盒內看不到 `~/.config/gh`、`~/.ssh`、`~/.claude`。
+- 寫專案根目錄 → Read-only file system；寫自己的 worktree → 成功。
+- 在 `.worktrees/` 以外要求 `rw` → 拒絕。
+- `curl https://github.com` → 代理回 403；不走代理 → 解析不到網址。
+- AGY（Gemini Carbon）和 Codex（gpt-reserve）透過 cc-suite runner 都正常完成；唯讀模式下 AGY 拒絕執行指令。
+- 被擋下的連線：GitHub（Codex 想更新 ponytail 外掛、AGY 的某個檢查）、`lh3.googleusercontent.com`（頭像）。都不影響執行。
 
-**如果 `bwrap` 在這台機器上跑不起來**：AGY 只做唯讀審查，所有程式碼改由 Codex 寫，因為 Codex 的寫入有自己的沙盒限制。
+**已知限制**：
+- 允許清單以網域為單位：`*.googleapis.com` 底下的任何 Google 服務都能連，不只 Gemini。
+- Codex 的 `-o /tmp/...` 輸出檔會寫進沙盒私有的 `/tmp`，結束就消失；runner 改從 JSON 串流取得結果，測試中沒有影響。
 
 ## 7. 驗證層級（誰能證明什麼）
 
@@ -137,8 +140,9 @@ M4 一定要有人在實機上跑。RFP §6.2 要求在 base M5 上量效能數�
 
 CI 費用：private repo 的 macOS 分鐘以 10 倍計費。workflow 只在功能分支 push 和 PR 時觸發，並設定 `concurrency` 取消舊的執行。
 
-## 8. 需要你決定
+## 8. 決定（使用者授權 Claude 決定，2026-12-21）
 
-1. 可以讓我在專案內測試沙盒和 AGY 的網路代理嗎？測試只在沙盒內列出目錄、在專案內建一個測試檔再刪掉，並讓 AGY 回答一句話，確認它只能連到 Gemini。
-2. `m<N>-*` 功能分支允許我直接 push（觸發 CI），只有合併進 `main` 前才問你，可以嗎？
-3. M4 的效能與真實影片驗收由你在 Mac 上跑，可以嗎？RFP 提到測試影片 A1–A13 由需求方提供，請確認到時你手上會有。
+1. 沙盒：已測試通過，AGY 和 Codex 都可以寫碼。
+2. push：Claude 可以直接 push `m<N>-*` 功能分支觸發 CI；交叉審查通過、CI 綠燈後，Claude 自行合併進 `main` 並回報。
+3. M4：效能與真實影片驗收必須在 Mac 實機上執行，到 M4 時再找使用者。
+4. 需求方問題（`plan.md` §10）：sidecar 放來源旁邊、找不到寫入權限時退到 Application Support；裁切不夠時預設 clamp 並列出幀號；§7 的三項偏離接受，寫進 README。
