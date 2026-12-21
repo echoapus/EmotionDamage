@@ -320,22 +320,18 @@ private func formatDescriptionBitsPerComponent(_ formatDesc: CMFormatDescription
     if let atoms = extensions[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms as String] as? [String: Any],
        let hvcC = atoms["hvcC"] as? Data,
        hvcC.count >= 2 {
-        if hvcC.count > 17 {
-            let bitDepthLuma = 8 + Int(hvcC[hvcC.startIndex + 17] & 0x07)
-            if bitDepthLuma >= 10 {
-                return bitDepthLuma
-            }
-        }
-        let profileIDC = hvcC[hvcC.startIndex + 1] & 0x1F
-        if profileIDC == 2 {
-            return 10
+        // HEVCDecoderConfigurationRecord (ISO/IEC 14496-15): byte 17 = chromaFormat, byte 18 = bitDepthLumaMinus8.
+        // Profile IDC alone does not prove the stream depth.
+        if hvcC.count > 18 {
+            return 8 + Int(hvcC[hvcC.startIndex + 18] & 0x07)
         }
     }
-    return 8
+    return 0  // unknown: fails a 10-bit assertion instead of passing it
 }
 
 private func meanMotionMagnitude(_ frames: [FrameMotion]) throws -> Double {
-    let valid = frames.dropFirst().filter { !$0.failed }
+    // Shot starts (first frame, detected cuts) are recorded as identity without a registration; exclude them.
+    let valid = frames.dropFirst().filter { !$0.failed && $0.motion != .identity }
     #expect(!valid.isEmpty, "Expected at least one frame to register successfully")
     try #require(!valid.isEmpty)
     let sum = valid.reduce(0.0) { acc, frame in

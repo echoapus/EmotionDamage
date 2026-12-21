@@ -550,6 +550,7 @@ public enum Exporter {
         private var remainingChannels: Int
         private var videoSamplesRead: Int = 0
         private var terminated: Bool = false
+        private var watchdog: DispatchSourceTimer?
 
         init(
             reader: AVAssetReader,
@@ -592,6 +593,18 @@ public enum Exporter {
                         self?.pump(channel)
                     }
                 }
+                // Readiness callbacks may never come again after an asynchronous writer/reader failure
+                // while every input is backpressured; poll status so the export cannot hang.
+                let timer = DispatchSource.makeTimerSource(queue: self.queue)
+                timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
+                timer.setEventHandler { [weak self] in
+                    guard let self, !self.terminated else { return }
+                    if let failure = self.currentFailureMessage(channelLabel: "watchdog") {
+                        self.finishOnce(throwing: StabilizeError.failed(failure))
+                    }
+                }
+                self.watchdog = timer
+                timer.resume()
             }
         }
 
@@ -751,6 +764,8 @@ public enum Exporter {
             dispatchPrecondition(condition: .onQueue(queue))
             guard !terminated else { return }
             terminated = true
+            watchdog?.cancel()
+            watchdog = nil
 
             for ch in channels {
                 let wasFinished = ch.finished

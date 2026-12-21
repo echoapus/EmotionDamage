@@ -158,9 +158,6 @@ enum SyntheticClip {
 
         guard writer.startWriting() else {
             let errDesc = writer.error?.localizedDescription ?? "AVAssetWriter.startWriting() failed"
-            if options.videoFormat == .hevc10BitHLG {
-                throw ClipError.hevcMain10Unavailable("AVAssetWriter failed starting HEVC Main10 encode: \(errDesc)")
-            }
             throw writer.error ?? NSError(
                 domain: "SyntheticClip",
                 code: 2,
@@ -324,10 +321,6 @@ enum SyntheticClip {
                 guard adaptor.append(pixelBuffer, withPresentationTime: pts) else {
                     let errDesc = writer.error?.localizedDescription
                         ?? "Failed appending video frame \(videoIndex) (writer status \(writer.status.rawValue))"
-                    if options.videoFormat == .hevc10BitHLG && videoIndex == 0 {
-                        writer.cancelWriting()
-                        throw ClipError.hevcMain10Unavailable("HEVC Main10 encoder rejected initial frame: \(errDesc)")
-                    }
                     throw writer.error ?? NSError(
                         domain: "SyntheticClip",
                         code: 4,
