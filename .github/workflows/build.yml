@@ -12,12 +12,27 @@ concurrency:
 jobs:
   build-test:
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
         run: xcodebuild -version && swift --version
       - name: Build
         run: swift build
-      - name: Test
-        run: swift test
+      - name: Test (each test alone, 180 s limit, so a hang names itself)
+        run: |
+          swift build --build-tests
+          swift test list --skip-build > tests.txt
+          echo "$(wc -l < tests.txt) tests"
+          fails=0
+          while read -r t; do
+            re=$(printf '%s' "$t" | sed 's/[][().*+?^$|\\]/\\&/g')
+            # perl's alarm survives exec, so a hung test is killed after 180 s and the loop moves on.
+            if perl -e 'alarm 180; exec @ARGV' swift test --skip-build --filter "^${re}\$" > out.txt 2>&1 < /dev/null; then
+              echo "PASS $t"
+            else
+              echo "FAIL $t (exit $?)"; grep -v '^[[:space:]]*$' out.txt | tail -60; fails=$((fails+1))
+            fi
+          done < tests.txt
+          echo "failed: $fails"
+          test "$fails" -eq 0
