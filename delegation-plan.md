@@ -9,7 +9,7 @@
 | 1 | 兩個 agent 同時在**同一個資料夾**寫碼，但一個資料夾同時只能在一個分支上，`m1-codex` / `m1-agy` 根本分不開 | 每個 agent 用自己的 **git worktree**（§4） |
 | 2 | 以為 AGY 的 `workspace-write` 只能寫專案資料夾。實際上 cc-suite 把它轉成 `--dangerously-skip-permissions`，**終端機沒有限制**；這台機器有 `repo`+`workflow` 權限的 gh token | 見 §6 安全：AGY 寫碼時暫時移開 gh 憑證 |
 | 3 | 用 `/cc-suite:audit` 做 Codex 審查。它是逐檔的通用品質稽核（SQL injection 之類），**不看 diff、不對照 RFP** | 直接呼叫 codex runner，用自訂的審查提示（§5） |
-| 4 | M1 要做「Vision A/B spike 量速度」和「直式影片 spike」。不能在本機跑，CI 是虛擬機、量出來的速度不代表 M5，也沒有測試影片 | 只做路線 B；正確性用 CI 上**程式合成**的測試影片驗證；速度留到實機 |
+| 4 | M1 要做「Vision A/B spike 量速度」和「直式影片 spike」。不能在本機跑，CI 是虛擬機、量出來的速度不代表 M5，也沒有測試影片 | 改用 Vision 原生的追蹤式 homographic 註冊（見 `plan.md` v2 §3.1）；正確性用 CI 上**程式合成**的測試影片驗證；速度留到實機 |
 | 5 | 要 LLM 手寫 `.xcodeproj`，非常容易壞 | 改成**純 SwiftPM**（app 也是 executable target），CI 用 `swift build` / `swift test` |
 | 6 | 每次 push 都問你，但 CI 修正迴圈每輪都要 push | 請你授權「功能分支可直接 push，`main` 才問」（§8） |
 | 7 | 沒有人在實機上跑 | 明列 M4 需要你的 Mac 跑效能與驗收（§7） |
