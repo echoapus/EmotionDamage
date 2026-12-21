@@ -211,3 +211,12 @@ public struct CorrectionPlan: Sendable, Equatable {
         self.clampedFrames = clampedFrames
     }
 }
+
+// MARK: - Export
+
+public enum ExportCodec: String, Codable, Sendable, CaseIterable {
+    case h264, hevc, prores422
+
+    /// Can this codec carry an HDR (HLG/PQ, 10-bit) source without converting it to SDR (#28)?
+    public var carriesHDR: Bool { self != .h264 }
+}
