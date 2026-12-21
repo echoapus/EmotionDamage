@@ -51,14 +51,14 @@ Tests/StabCoreTests/
 
 | 里程碑 | Codex（純邏輯） | AGY（Apple 框架 / GPU / UI） |
 |---|---|---|
-| M0 | — | — （Claude：Package.swift、Contracts、CI、合成測試影片產生器） |
-| M1 | Sidecar（Codable、版本、指紋、原子寫入）、Trajectory（累積、Smooth/Lock、按切點分段）+ 單元測試 | Probe（白名單、HDR/360/旋轉偵測）、Analysis（路線 B：optical flow + RANSAC）+ 合成畫面座標測試 |
-| M1 整合 | Claude：`stab analyze` / `stab render` 串起來 | |
-| M2 | 裁切求解器 + clamp、Report/診斷文字、設定持久化 | Render（Metal YUV warp、bicubic）、Export 基本版（影像 + 音訊直通） |
-| M3 | 場景切點分數、手動切點寫回 sidecar、取消/暫存檔清理 | SwiftUI 預覽與滑桿、before/after、Export 進階（HDR 規則、metadata、VFR、檔名衝突）、Lanczos |
+| M0 | — | — （Claude：Package.swift、Contracts、CI） |
+| M1 | Sidecar（Codable、`.atomic` 寫入、CryptoKit 指紋）、Trajectory（vDSP 平滑、Lock、按切點分段）、homography → similarity 擬合 + 單元測試 | 合成測試影片產生器、Probe、Analysis（Vision 追蹤式 homographic 註冊、Core Image 殘差、feature print）+ 座標測試 |
+| M1 整合 | Claude：`stab analyze` | |
+| M2 | 裁切求解器 + clamp、Report/診斷文字 | Composition（AVVideoComposition + Core Image + bicubic CIKernel）、Export（AVOutputSettingsAssistant、音訊直通）、`stab render` |
+| M3 | 手動切點寫回 sidecar、設定持久化、取消/暫存檔清理 | SwiftUI + AVKit 預覽、before/after、HDR 規則、metadata、拒收路徑、Lanczos |
 | M4 | 驗收腳本（A1–A13 報表、A/V 同步檢查） | 文件（README、ARCHITECTURE、SIDECAR.md） |
 
-和 v1 相比：Export 基本版提前到 M2，因為 M1 整合之後最先需要的是「能輸出檔案」；UI 延後到 M3，因為 UI 只是呼叫已完成的模組。
+原則：**能用 macOS 原生 API 就不自己寫**（對照表見 `plan.md` §2）。任務單會列出該用的原生 API；審查時，「自己重寫了原生 API 已經提供的功能」算必修問題。
 
 ## 4. 每輪流程
 
@@ -90,6 +90,7 @@ Tests/StabCoreTests/
 3. 會造成資料遺失或輸出壞檔的錯誤處理（#8、#42、#44、N4）。
 4. CI 抓不到的執行期問題，例如 HDR metadata 是否真的複製、音訊是否真的直通。
 5. 不確定某個 Apple API 的行為就標「待確認」，不能直接放過。
+6. 有原生 API 可用卻自己重寫的地方，一律列為必修（對照 `plan.md` §2）。
 
 回報格式：`檔案:行號 | 必修/建議 | RFP 條目 | 問題 | 失敗情境`。不要回報風格問題。
 
