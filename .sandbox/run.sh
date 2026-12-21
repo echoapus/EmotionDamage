@@ -27,6 +27,10 @@ if [ "$access" = rw ]; then
   args+=(--bind "$wd" "$wd")
 fi
 
+# Runner scratch (e.g. codex -o output file): callers set TMPDIR here so it stays in the project.
+mkdir -p "$project/.agent-state/tmp"
+args+=(--bind "$project/.agent-state/tmp" "$project/.agent-state/tmp")
+
 sock="$project/.agent-state/proxy.sock"
 [ -S "$sock" ] || { echo "run.sh: proxy not running; start: python3 -I .sandbox/proxy.py serve" >&2; exit 2; }
 args+=(--unshare-net --ro-bind "$sock" /tmp/llm-proxy.sock

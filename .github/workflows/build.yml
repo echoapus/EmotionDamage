@@ -1,9 +1,9 @@
 name: build
 
+# Manual only until all milestones are done (user decision 2026-12-21): run from the Actions tab
+# or `gh workflow run build.yml --ref <branch>`.
 on:
-  push:
-    branches: [main, "m*-codex", "m*-agy"]
-  pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

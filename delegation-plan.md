@@ -72,14 +72,13 @@ Tests/StabCoreTests/
    都透過 §6 的沙盒包裝執行，CLAUDE_PLUGIN_DATA=<專案>/.agent-state
    cd .worktrees/codex && codex runner --kind implement  (gpt-reserve, medium, workspace-write)
    cd .worktrees/agy   && agy runner   --kind agy        ("Gemini Carbon (Medium)", workspace-write)
-3. Claude：確認只動了允許的資料夾、沒改 Contracts → commit → push 分支 → 等 CI
-   CI 紅燈：把錯誤訊息交回原作者修（寫碼模型），最多 3 次；還不行由 Claude 接手或升級模型
-4. CI 綠燈 → 交叉審查（read-only，在對方的 worktree 裡）
+3. Claude：確認只動了允許的資料夾、沒改 Contracts → 在本機 commit（**不 push 功能分支、不跑 CI**，使用者決定 2026-12-21）
+4. 交叉審查（read-only，在對方的 worktree 裡；審查者同時負責「能不能編譯、測試會不會過」）
    AGY 審 m<N>-codex：agy runner, "Gemini Neon (XHigh)", read-only
    Codex 審 m<N>-agy：codex runner --kind review, gpt-6.3-astra, high, read-only
 5. Claude 合併兩份審查：去重、去誤報、分成「必修 / 可延後」，可延後的記到 plan.md
 6. 必修交回原作者修 → CI → 只審修正的 diff；最多 2 輪，仍有爭議由 Claude 裁決
-7. 開 PR 合併進 main（合併前問你）→ 移除 worktree → 下一個里程碑
+7. 在本機合併進 main，提交里程碑 commit，push main（CI 只能手動觸發，所以 push 不會跑 CI）→ 移除 worktree → 下一個里程碑
 ```
 
 ## 5. 審查提示（兩邊共用）
@@ -127,6 +126,10 @@ Tests/StabCoreTests/
 **已知限制**：
 - 允許清單以網域為單位：`*.googleapis.com` 底下的任何 Google 服務都能連，不只 Gemini。
 - Codex 的 `-o /tmp/...` 輸出檔會寫進沙盒私有的 `/tmp`，結束就消失；runner 改從 JSON 串流取得結果，測試中沒有影響。
+
+## 6.5 CI 暫停（使用者決定，2026-12-21）
+
+所有里程碑完成之前不跑線上 CI，只靠交叉審查。workflow 改成只能手動觸發（`workflow_dispatch`），push 不會自動執行。最後一次性手動跑 CI，把累積的編譯錯誤一起修掉。
 
 ## 7. 驗證層級（誰能證明什麼）
 
