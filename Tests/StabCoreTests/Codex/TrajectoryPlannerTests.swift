@@ -3,6 +3,7 @@ import Testing
 @testable import StabCore
 
 private let frameRate = 30.0
+private let landscape = 16.0 / 9.0
 
 private func frames(count: Int, cut: Int? = nil, changedAfterCut: Bool = false) -> [FrameMotion] {
     (0..<count).map { i in
@@ -47,9 +48,21 @@ private func detrendedAmplitude(_ values: [Double]) -> Double {
     return residuals.max()! - residuals.min()!
 }
 
+private func borderless(_ transform: Similarity, aspectRatio: Double) -> Bool {
+    let inverse = transform.inverse
+    for x in [-aspectRatio / 2, aspectRatio / 2] {
+        for y in [-0.5, 0.5] {
+            let point = inverse.apply(SIMD2(x, y))
+            if abs(point.x) > aspectRatio / 2 + 1e-9 || abs(point.y) > 0.5 + 1e-9 { return false }
+        }
+    }
+    return true
+}
+
 @Test func smoothPreservesPanAndRemovesTranslationRotationAndScaleJitter() {
     let input = frames(count: 300)
     let plan = TrajectoryPlanner.plan(frames: input, cuts: [], frameRate: frameRate,
+                                      aspectRatio: landscape,
                                       settings: StabilizationSettings(smoothingSeconds: 1, cropPercent: 0))
     let corrected = path(plan, input)
     let interior = 60..<240
@@ -70,6 +83,7 @@ private func detrendedAmplitude(_ values: [Double]) -> Double {
     let input = frames(count: 80)
     let cuts = [40]
     let plan = TrajectoryPlanner.plan(frames: input, cuts: cuts, frameRate: frameRate,
+                                      aspectRatio: landscape,
                                       settings: StabilizationSettings(mode: .lock, cropPercent: 0))
     let corrected = path(plan, input, cuts)
     for (start, end) in zip([0] + cuts, cuts + [input.count]) {
@@ -94,30 +108,31 @@ private func detrendedAmplitude(_ values: [Double]) -> Double {
     let original = frames(count: 100, cut: 50)
     let changed = frames(count: 100, cut: 50, changedAfterCut: true)
     let settings = StabilizationSettings(smoothingSeconds: 1, cropPercent: 0)
-    let first = TrajectoryPlanner.plan(frames: original, cuts: [50], frameRate: frameRate, settings: settings)
-    let second = TrajectoryPlanner.plan(frames: changed, cuts: [50], frameRate: frameRate, settings: settings)
+    let first = TrajectoryPlanner.plan(frames: original, cuts: [50], frameRate: frameRate, aspectRatio: landscape, settings: settings)
+    let second = TrajectoryPlanner.plan(frames: changed, cuts: [50], frameRate: frameRate, aspectRatio: landscape, settings: settings)
     for i in 0..<50 { #expect(first.transforms[i] == second.transforms[i]) }
 
     var changedBefore = original
     changedBefore[49].motion = Similarity(tx: 10)
-    let third = TrajectoryPlanner.plan(frames: changedBefore, cuts: [50], frameRate: frameRate, settings: settings)
+    let third = TrajectoryPlanner.plan(frames: changedBefore, cuts: [50], frameRate: frameRate, aspectRatio: landscape, settings: settings)
     for i in 50..<100 { #expect(first.transforms[i] == third.transforms[i]) }
 
     var changedAtCut = original
     changedAtCut[50].motion = Similarity(tx: 10)
-    let fourth = TrajectoryPlanner.plan(frames: changedAtCut, cuts: [50], frameRate: frameRate, settings: settings)
+    let fourth = TrajectoryPlanner.plan(frames: changedAtCut, cuts: [50], frameRate: frameRate, aspectRatio: landscape, settings: settings)
     for i in 50..<100 { #expect(first.transforms[i] == fourth.transforms[i]) }
 }
 
 @Test func emptySingleAndCropCases() {
     let settings = StabilizationSettings(smoothingSeconds: 1, cropPercent: 0)
-    #expect(TrajectoryPlanner.plan(frames: [], cuts: [], frameRate: 30, settings: settings).transforms.isEmpty)
+    #expect(TrajectoryPlanner.plan(frames: [], cuts: [], frameRate: 30, aspectRatio: landscape, settings: settings).transforms.isEmpty)
     let one = [FrameMotion(time: 0, motion: Similarity(tx: 1), residual: 0, cutScore: 0)]
-    #expect(TrajectoryPlanner.plan(frames: one, cuts: [], frameRate: 30, settings: settings).transforms == [.identity])
+    #expect(TrajectoryPlanner.plan(frames: one, cuts: [], frameRate: 30, aspectRatio: landscape, settings: settings).transforms == [.identity])
 
     let input = frames(count: 3)
-    let noCrop = TrajectoryPlanner.plan(frames: input, cuts: [], frameRate: 30, settings: settings)
+    let noCrop = TrajectoryPlanner.plan(frames: input, cuts: [], frameRate: 30, aspectRatio: landscape, settings: settings)
     let crop = TrajectoryPlanner.plan(frames: input, cuts: [], frameRate: 30,
+                                      aspectRatio: landscape,
                                       settings: StabilizationSettings(smoothingSeconds: 1, cropPercent: 10))
     for i in input.indices {
         let zoom = Similarity(logScale: log(1 / 0.9)).composed(after: noCrop.transforms[i])
@@ -126,4 +141,52 @@ private func detrendedAmplitude(_ values: [Double]) -> Double {
         #expect(abs(crop.transforms[i].rotation - zoom.rotation) < 1e-12)
         #expect(abs(crop.transforms[i].logScale - zoom.logScale) < 1e-12)
     }
+}
+
+@Test func requiredCropForVerticalTranslationIsAnalytical() {
+    let input = [
+        FrameMotion(time: 0, motion: Similarity(ty: 0.03), residual: 0, cutScore: 0),
+        FrameMotion(time: 1, motion: Similarity(ty: -0.06), residual: 0, cutScore: 0)
+    ]
+    let plan = TrajectoryPlanner.plan(frames: input, cuts: [], frameRate: 30,
+                                      aspectRatio: landscape,
+                                      settings: StabilizationSettings(mode: .lock, cropPercent: 6))
+    #expect(abs(plan.requiredCropPercent - 6) < 0.05)
+}
+
+@Test func rotationRequiresCrop() {
+    let input = [FrameMotion(time: 0, motion: Similarity(rotation: 2 * .pi / 180), residual: 0, cutScore: 0),
+                 FrameMotion(time: 1, motion: Similarity(rotation: 2 * .pi / 180), residual: 0, cutScore: 0)]
+    let plan = TrajectoryPlanner.plan(frames: input, cuts: [], frameRate: 30,
+                                      aspectRatio: landscape,
+                                      settings: StabilizationSettings(mode: .lock, cropPercent: 0))
+    #expect(plan.requiredCropPercent > 0)
+}
+
+@Test func insufficientCropClampsAndKeepsCornersInside() {
+    let input = (0..<3).map { FrameMotion(time: Double($0), motion: Similarity(tx: 0.1), residual: 0, cutScore: 0) }
+    let noCrop = TrajectoryPlanner.plan(frames: input, cuts: [], frameRate: 30,
+                                        aspectRatio: landscape,
+                                        settings: StabilizationSettings(mode: .lock, cropPercent: 0))
+    #expect(noCrop.clampedFrames == [0, 2])
+    for transform in noCrop.transforms { #expect(borderless(transform, aspectRatio: landscape)) }
+
+    let enoughCrop = TrajectoryPlanner.plan(frames: input, cuts: [], frameRate: 30,
+                                            aspectRatio: landscape,
+                                            settings: StabilizationSettings(mode: .lock, cropPercent: 20))
+    #expect(enoughCrop.clampedFrames.isEmpty)
+}
+
+@Test func portraitAndLandscapeNeedDifferentCrop() {
+    let input = [
+        FrameMotion(time: 0, motion: Similarity(tx: 0.03), residual: 0, cutScore: 0),
+        FrameMotion(time: 1, motion: Similarity(tx: -0.06), residual: 0, cutScore: 0)
+    ]
+    let landscapePlan = TrajectoryPlanner.plan(frames: input, cuts: [], frameRate: 30,
+                                               aspectRatio: landscape,
+                                               settings: StabilizationSettings(mode: .lock))
+    let portraitPlan = TrajectoryPlanner.plan(frames: input, cuts: [], frameRate: 30,
+                                              aspectRatio: 9.0 / 16.0,
+                                              settings: StabilizationSettings(mode: .lock))
+    #expect(portraitPlan.requiredCropPercent > landscapePlan.requiredCropPercent)
 }
