@@ -1,13 +1,23 @@
-import StabCore
+import AppKit
 import SwiftUI
 
-// Placeholder window until M3 (plan.md §3.9).
 @main
 struct StabilizeApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @StateObject private var model = AppModel()
+
     var body: some Scene {
-        WindowGroup {
-            Text("Stabilize")
-                .frame(minWidth: 480, minHeight: 320)
+        WindowGroup("Stabilize") {
+            ContentView(model: model)
+                .frame(minWidth: 640, minHeight: 560)
         }
+    }
+}
+
+private final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApplication.shared.setActivationPolicy(.regular)
+        // VERIFY: confirm NSApplication.shared.activate() (macOS 14+) brings an unbundled SPM SwiftUI executable window to the foreground on macOS 15.
+        NSApplication.shared.activate()
     }
 }
