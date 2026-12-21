@@ -137,8 +137,10 @@ private func borderless(_ transform: Similarity, aspectRatio: Double) -> Bool {
     let crop = TrajectoryPlanner.plan(frames: input, cuts: [], frameRate: 30,
                                       aspectRatio: landscape,
                                       settings: StabilizationSettings(smoothingSeconds: 1, cropPercent: 10))
+    // Both crops are above the required crop, so only the zoom differs: 10% vs 5% is a ratio of 0.95/0.9.
+    #expect(lowCrop.clampedFrames.isEmpty && crop.clampedFrames.isEmpty)
     for i in input.indices {
-        let zoom = Similarity(logScale: log(1 / 0.9)).composed(after: lowCrop.transforms[i])
+        let zoom = Similarity(logScale: log(0.95 / 0.9)).composed(after: lowCrop.transforms[i])
         #expect(abs(crop.transforms[i].tx - zoom.tx) < 1e-12)
         #expect(abs(crop.transforms[i].ty - zoom.ty) < 1e-12)
         #expect(abs(crop.transforms[i].rotation - zoom.rotation) < 1e-12)

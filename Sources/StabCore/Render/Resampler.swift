@@ -6,7 +6,7 @@ import os
 public enum Resampler {
     private static let logger = Logger(subsystem: "StabCore", category: "Resampler")
 
-    static let metalSource: String = """
+    static let metalHeader: String = """
     #include <metal_stdlib>
     #include <CoreImage/CoreImage.h>
     using namespace metal;
@@ -37,6 +37,9 @@ public enum Resampler {
         return (sin(pix) / pix) * (sin(pix3) / pix3);
     }
 
+    """
+
+    static let bicubicSource: String = metalHeader + """
     [[ stitchable ]] float4 bicubicResample(
         coreimage::sampler src,
         float4 invLinear,
@@ -71,6 +74,9 @@ public enum Resampler {
         return acc;
     }
 
+    """
+
+    static let lanczosSource: String = metalHeader + """
     [[ stitchable ]] float4 lanczosResample(
         coreimage::sampler src,
         float4 invLinear,
@@ -123,13 +129,12 @@ public enum Resampler {
     private static let kernels: CompiledKernels = {
         do {
             // VERIFY: confirm CIKernel.kernels(withMetalString:) compiles [[ stitchable ]] kernels with <CoreImage/CoreImage.h> at runtime under SwiftPM on macOS 15.
-            let loaded = try CIKernel.kernels(withMetalString: metalSource)
-            let bicubic = loaded.first(where: { $0.name == "bicubicResample" })
-                ?? (loaded.count >= 1 ? loaded[0] : nil)
-            let lanczos = loaded.first(where: { $0.name == "lanczosResample" })
-                ?? (loaded.count >= 2 ? loaded[1] : nil)
+            // One source per kernel: with both functions in one string the lanczos lookup returned the
+            // bicubic kernel (CI measured identical output on macOS 15).
+            let bicubic = try CIKernel.kernels(withMetalString: bicubicSource).first
+            let lanczos = try CIKernel.kernels(withMetalString: lanczosSource).first
             if bicubic == nil || lanczos == nil {
-                logger.error("Custom resampling Metal kernels incomplete (loaded \(loaded.count) kernels); falling back to bilinear where missing.")
+                logger.error("Custom resampling Metal kernels missing; falling back to bilinear where missing.")
             }
             return CompiledKernels(bicubic: bicubic, lanczos: lanczos)
         } catch {

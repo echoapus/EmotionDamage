@@ -1005,10 +1005,10 @@ private func meanMotionMagnitude(_ frames: [FrameMotion]) throws -> Double {
 }
 
 @Test func bicubicAndLanczosKernelsCompileMatchIntegerShiftAndDifferWithOvershootOnHalfPixelEdge() throws {
-    let loaded = try CIKernel.kernels(withMetalString: Resampler.metalSource)
-    #expect(loaded.count >= 2)
-    #expect(loaded.contains(where: { $0.name == "bicubicResample" }))
-    #expect(loaded.contains(where: { $0.name == "lanczosResample" }))
+    let bicubicKernels = try CIKernel.kernels(withMetalString: Resampler.bicubicSource)
+    let lanczosKernels = try CIKernel.kernels(withMetalString: Resampler.lanczosSource)
+    #expect(bicubicKernels.contains(where: { $0.name == "bicubicResample" }))
+    #expect(lanczosKernels.contains(where: { $0.name == "lanczosResample" }))
 
     let width = 32
     let height = 24
