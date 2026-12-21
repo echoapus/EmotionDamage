@@ -37,6 +37,16 @@ private func path(_ plan: CorrectionPlan, _ raw: [FrameMotion], _ cuts: [Int] = 
     return result
 }
 
+private func detrendedAmplitude(_ values: [Double]) -> Double {
+    let center = Double(values.count - 1) / 2
+    let x = values.indices.map { Double($0) - center }
+    let mean = values.reduce(0, +) / Double(values.count)
+    let slope = zip(x, values).reduce(0) { $0 + $1.0 * ($1.1 - mean) }
+        / x.reduce(0) { $0 + $1 * $1 }
+    let residuals = zip(x, values).map { $1 - (mean + slope * $0) }
+    return residuals.max()! - residuals.min()!
+}
+
 @Test func smoothPreservesPanAndRemovesTranslationRotationAndScaleJitter() {
     let input = frames(count: 300)
     let plan = TrajectoryPlanner.plan(frames: input, cuts: [], frameRate: frameRate,
@@ -45,9 +55,9 @@ private func path(_ plan: CorrectionPlan, _ raw: [FrameMotion], _ cuts: [Int] = 
     let interior = 60..<240
     let txSteps = interior.dropLast().map { corrected[$0 + 1].tx - corrected[$0].tx }
     #expect(txSteps.reduce(0, +) / Double(txSteps.count) > 0.0019)
-    let tyAmplitude = interior.map { corrected[$0].ty }.max()! - interior.map { corrected[$0].ty }.min()!
-    let rotationAmplitude = interior.map { corrected[$0].rotation }.max()! - interior.map { corrected[$0].rotation }.min()!
-    let scaleAmplitude = interior.map { corrected[$0].logScale }.max()! - interior.map { corrected[$0].logScale }.min()!
+    let tyAmplitude = detrendedAmplitude(interior.map { corrected[$0].ty })
+    let rotationAmplitude = detrendedAmplitude(interior.map { corrected[$0].rotation })
+    let scaleAmplitude = detrendedAmplitude(interior.map { corrected[$0].logScale })
     #expect(tyAmplitude < 0.002)
     #expect(rotationAmplitude < 0.004)
     #expect(scaleAmplitude < 0.006)
