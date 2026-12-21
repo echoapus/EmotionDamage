@@ -38,7 +38,7 @@ public enum TrajectoryPlanner {
             start = end
         }
 
-        let requiredCrop = corrections.map { requiredCrop(for: $0, aspectRatio: aspectRatio) }.max() ?? 0
+        let neededCrop = corrections.map { requiredCrop(for: $0, aspectRatio: aspectRatio) }.max() ?? 0
         var clampedFrames: [Int] = []
         for i in corrections.indices where !borderless(corrections[i], crop: crop, aspectRatio: aspectRatio) {
             var lower = 0.0
@@ -56,7 +56,7 @@ public enum TrajectoryPlanner {
         }
 
         let transforms = corrections.map { Similarity(logScale: log(zoom)).composed(after: $0) }
-        return CorrectionPlan(transforms: transforms, requiredCropPercent: requiredCrop,
+        return CorrectionPlan(transforms: transforms, requiredCropPercent: neededCrop,
                               clampedFrames: clampedFrames)
     }
 
