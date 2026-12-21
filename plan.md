@@ -102,7 +102,7 @@ Nothing native does this, so it stays custom (about 40 lines):
 
 - Video: `AVAssetReaderVideoCompositionOutput` (the same composition) → `AVAssetWriterInput` with settings from `AVOutputSettingsAssistant` for H.264, HEVC or ProRes 422 (#26).
 - Audio: passthrough for every track. If there is no audio, or a track cannot be passed through, say so before export (#25).
-- Timing: composition output keeps source PTS values, so VFR timing holds. Accept 23.976–120 fps and refuse anything else at probe (#29, #30).
+- Timing: by default a video composition renders at its fixed `frameDuration`, which would turn VFR into constant frame rate and break A10. Set `sourceTrackIDForFrameTiming` to the source video track so output frames keep the source PTS (to verify in CI with a synthetic VFR clip). Accept 23.976–120 fps and refuse anything else at probe (#29, #30).
 - HDR rule: an HLG/PQ source can only go to HEVC Main10 or ProRes. H.264 is refused with a message, never converted to SDR silently (A12).
 - Metadata copied from the source; keys the writer rejects are listed (#36).
 - Write to `.<name>.partial.mov`, then `FileManager.moveItem` after `finishWriting`. Delete it on cancel or failure. Collision → add ` 2`, ` 3`, never overwrite (#24, #42, #44).
@@ -139,6 +139,8 @@ One window: drop zone → Analyze (`ProgressView` + Cancel) → `VideoPlayer` wi
 | Core Image HDR path alters HLG/PQ values | Integration test compares the output's color extensions with the source's; refuse HDR if it can't hold (#28 allows refusal) |
 | Bilinear softness if the custom kernel is skipped | The kernel is in M2 scope, not optional |
 | Rolling shutter (A4), wide-angle edges (A8) | Documented limits of a similarity model |
+| Composition re-times VFR to constant rate (A10, mandatory) | `sourceTrackIDForFrameTiming`; CI test compares every output PTS with the source |
+| Core Image color shift (wrong gamma/matrix on untagged or 10-bit input) | CI identity test: correction = identity, output vs input max difference ≤ 1 code value for 8-bit and 10-bit SDR clips; untagged sources treated as BT.709 explicitly |
 | `macos-26` runner not available | Build on `macos-15`, guard the projection check with `#available` |
 
 ## 7. Deviations from the RFP text (need requester sign-off)
