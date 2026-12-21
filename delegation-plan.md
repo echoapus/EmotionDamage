@@ -1,84 +1,119 @@
-# 委派計畫：Codex + AGY 分工寫碼、交叉互審
+# 委派計畫：Codex + AGY 分工寫碼、交叉互審（v2，重新審視後）
 
 依據：`plan.md`（技術方案）與 `ED_RFP.md`。本文件只規劃「誰寫、誰審、用什麼模型、怎麼交接」。
 
-## 0. 環境現況（已檢查）
+## 0. v1 → v2 修正了什麼
 
-| 項目 | 狀態 | 影響 |
+| # | v1 的問題 | v2 的做法 |
 |---|---|---|
-| Codex CLI 0.179.0 | 可用，13 個模型 | 走 `/cc-suite:implement`、`/cc-suite:audit` |
-| AGY 1.6.1 | 可用，23 個模型 | 走 `/cc-suite:agy` |
-| git | 有，但專案**還不是 repo** | 互審需要 diff，第一步要 `git init` |
-| Swift / Xcode | **沒有**（這台是 Linux） | 本機不編譯；編譯交給 GitHub Actions，見 §6 |
-| `.cc-suite.md` | 沒有 | 可選；用 `/cc-suite:init` 產生預設值 |
+| 1 | 兩個 agent 同時在**同一個資料夾**寫碼，但一個資料夾同時只能在一個分支上，`m1-codex` / `m1-agy` 根本分不開 | 每個 agent 用自己的 **git worktree**（§4） |
+| 2 | 以為 AGY 的 `workspace-write` 只能寫專案資料夾。實際上 cc-suite 把它轉成 `--dangerously-skip-permissions`，**終端機沒有限制**；這台機器有 `repo`+`workflow` 權限的 gh token | 見 §6 安全：AGY 寫碼時暫時移開 gh 憑證 |
+| 3 | 用 `/cc-suite:audit` 做 Codex 審查。它是逐檔的通用品質稽核（SQL injection 之類），**不看 diff、不對照 RFP** | 直接呼叫 codex runner，用自訂的審查提示（§5） |
+| 4 | M1 要做「Vision A/B spike 量速度」和「直式影片 spike」。不能在本機跑，CI 是虛擬機、量出來的速度不代表 M5，也沒有測試影片 | 只做路線 B；正確性用 CI 上**程式合成**的測試影片驗證；速度留到實機 |
+| 5 | 要 LLM 手寫 `.xcodeproj`，非常容易壞 | 改成**純 SwiftPM**（app 也是 executable target），CI 用 `swift build` / `swift test` |
+| 6 | 每次 push 都問你，但 CI 修正迴圈每輪都要 push | 請你授權「功能分支可直接 push，`main` 才問」（§8） |
+| 7 | 沒有人在實機上跑 | 明列 M4 需要你的 Mac 跑效能與驗收（§7） |
 
-## 1. 角色
+## 1. 環境現況
 
-- **Claude（我）**：架構師與整合者。先寫共用介面，把工作切成小任務單，收集審查結果，決定哪些問題要修。
-- **Codex**：負責「純邏輯 + 資料」模組。
-- **AGY**：負責「Apple 框架 + GPU + UI」模組。
-- **交叉互審**：Codex 寫的由 AGY 審，AGY 寫的由 Codex 審。審查一律 `read-only` sandbox。
+| 項目 | 狀態 |
+|---|---|
+| Codex CLI 0.179.0 | 可用；runner 以目前目錄為工作區，所以 `cd` 到 worktree 再呼叫即可 |
+| AGY 1.6.1 | 可用；同一時間只跑一個 agy 工作（cc-suite 在兩個 agy 同時結束時會拿不到對話 id，無法 resume） |
+| git / GitHub | `main` 已推到 https://github.com/echoapus/EmotionDamage（private） |
+| Swift / Xcode | 本機沒有，也不裝；編譯交給 GitHub Actions |
 
-## 2. 模型分配
+## 2. 角色與模型
 
-| 用途 | Codex | AGY |
+| | 寫碼 / 修正 | 審查（唯讀） |
 |---|---|---|
-| 寫碼（低階） | `gpt-reserve` · effort `medium`（官方描述「fast and affordable agentic coding model」；Codex 負責的是純邏輯模組，這個等級足夠。如果審查發現問題太多，再升回 `gpt-6.2-sol`） | `Gemini Carbon (Medium)`（使用者指定）＊ |
-| 審查（高階） | `gpt-6.3-astra` · effort `high`（最強模型；`xhigh` 留給 M3 Metal/Export 這類高風險模組） | `Gemini Neon (XHigh)`（AGY 預設旗艦 Neon 的最高 effort） |
-| 修正 | 回到原作者，用寫碼模型 | 同左 |
+| Codex | `gpt-reserve` · medium | `gpt-6.3-astra` · high（M3 Export/Render 用 xhigh） |
+| AGY | `Gemini Carbon (Medium)` | `Gemini Neon (XHigh)` |
+| Claude | 共用介面、CI、整合、合併審查結果、裁決 | — |
 
-＊AGY 的 Gemini 家族（Neon / Carbon / Helium / Hydrogen）在 preflight 裡沒有標示誰高誰低，只知道 Neon 是預設。`agy models` 也沒有附說明。寫碼由使用者指定用 Carbon。AGY 負責的是 Metal、AVFoundation 這類最難的模組，所以 effort 用 Medium，不降到 Low；如果審查問題太多，再改用 Carbon (High)。AGY 也能跑 Claude Sonnet/Opus，但審查用 Gemini 可以讓兩個審查者來自不同的模型家族，比較容易抓到對方的盲點。
+交叉：Codex 寫的由 AGY（Neon）審，AGY 寫的由 Codex（astra）審。
 
-## 3. 模組分工（對應 `plan.md` §1）
+升級規則：同一模組連續兩輪審查都還有「必修」問題，該作者的寫碼模型升一階（Codex → `gpt-6.2-sol`，AGY → `Gemini Carbon (High)`）。
 
-先由 Claude 寫 `StabCore/Contracts/`：共用的型別與 protocol（`FrameMotion`、`Sidecar`、`Correction`、`ProbeResult`、`MotionEstimator`、`FrameRenderer` 等），然後鎖定，避免兩邊各自發明介面。
+## 3. 專案結構與分工
 
-| 里程碑 | Codex 寫 | AGY 寫 |
+純 SwiftPM，`swift-tools-version: 6.0`，但用 **Swift 5 語言模式**：減少低階模型寫 Swift 6 嚴格並行時的編譯錯誤。
+
+```
+Package.swift
+Sources/StabCore/Contracts/   ← Claude 寫，鎖定；改動要經過 Claude
+Sources/StabCore/<模組>/       ← 依下表分給 Codex 或 AGY
+Sources/stab/                  ← CLI
+Sources/StabilizeApp/          ← SwiftUI（executable target）
+Tests/StabCoreTests/
+.github/workflows/build.yml    ← Claude 寫
+```
+
+| 里程碑 | Codex（純邏輯） | AGY（Apple 框架 / GPU / UI） |
 |---|---|---|
-| M1 | Sidecar（Codable、版本、指紋、原子寫入）、Trajectory（累積、Smooth/Lock、切點分段）、單元測試 | Probe（格式白名單、HDR/360/旋轉偵測）、Analysis（Vision 兩條路線 spike A/B）、`stab` CLI 骨架 |
-| M2 | 設定持久化、取消流程（暫存檔清理）、Report/診斷文字 | Render（Metal YUV warp、bicubic、CVMetalTextureCache）、SwiftUI 預覽與滑桿 |
-| M3 | 裁切求解器 + clamp、場景切點分數、手動切點寫回 sidecar | Export（AVAssetWriter、音訊直通、metadata、HDR 規則、檔名衝突）、Lanczos、before/after |
+| M0 | — | — （Claude：Package.swift、Contracts、CI、合成測試影片產生器） |
+| M1 | Sidecar（Codable、版本、指紋、原子寫入）、Trajectory（累積、Smooth/Lock、按切點分段）+ 單元測試 | Probe（白名單、HDR/360/旋轉偵測）、Analysis（路線 B：optical flow + RANSAC）+ 合成畫面座標測試 |
+| M1 整合 | Claude：`stab analyze` / `stab render` 串起來 | |
+| M2 | 裁切求解器 + clamp、Report/診斷文字、設定持久化 | Render（Metal YUV warp、bicubic）、Export 基本版（影像 + 音訊直通） |
+| M3 | 場景切點分數、手動切點寫回 sidecar、取消/暫存檔清理 | SwiftUI 預覽與滑桿、before/after、Export 進階（HDR 規則、metadata、VFR、檔名衝突）、Lanczos |
 | M4 | 驗收腳本（A1–A13 報表、A/V 同步檢查） | 文件（README、ARCHITECTURE、SIDECAR.md） |
 
-分法原則：兩邊**不寫同一個檔案**，只透過 Contracts 溝通，所以可以並行，不會衝突。
+和 v1 相比：Export 基本版提前到 M2，因為 M1 整合之後最先需要的是「能輸出檔案」；UI 延後到 M3，因為 UI 只是呼叫已完成的模組。
 
 ## 4. 每輪流程
 
 ```
-1. Claude：寫任務單 tasks/<M>-<agent>.md（範圍、檔案清單、要遵守的 Contracts、驗收條件）
-2. 寫碼（並行，背景執行）
-   Codex: /cc-suite:implement tasks/M1-codex.md --background   （gpt-reserve, medium, workspace-write）
-   AGY:   /cc-suite:agy --model "Gemini Carbon (Medium)" --sandbox workspace-write --background <任務單內容>
-3. Claude：檢查兩邊只動了自己的檔案 → 各自 git commit（分支 m1-codex / m1-agy）→ 推上 GitHub，等 CI
-   CI 失敗：錯誤訊息直接交回原作者修（寫碼模型），修到綠燈才進入審查
-4. 交叉審查（read-only）
-   AGY 審 Codex 的 diff：/cc-suite:agy --model "Gemini Neon (XHigh)" --sandbox read-only
-   Codex 審 AGY 的 diff：/cc-suite:audit（gpt-6.3-astra, high）
-   審查重點：正確性、是否符合 RFP 對應條目、違反 Contracts、會造成資料遺失的錯誤處理
-5. Claude：合併兩份審查，去掉重複與誤報，分成「必修 / 可延後」
-6. 修正：必修項目交回原作者（/cc-suite:continue 或新的 implement，用寫碼模型）
-7. 複審：只審修正的 diff，最多 2 輪；還有爭議就由 Claude 裁決並寫進 plan.md 風險表
-8. 合併進 main，進下一個里程碑
+0. Claude 寫任務單 tasks/M<N>-<agent>.md：
+   範圍、允許修改的資料夾、要用的 Contracts、對應的 RFP 條目、要寫的測試
+1. 建 worktree（各自一個分支）
+   git worktree add ../ED-codex -b m<N>-codex main
+   git worktree add ../ED-agy   -b m<N>-agy   main
+2. 寫碼（並行、背景）
+   cd ../ED-codex && codex runner --kind implement  (gpt-reserve, medium, workspace-write)
+   cd ../ED-agy   && agy runner   --kind agy        ("Gemini Carbon (Medium)", workspace-write)
+3. Claude：確認只動了允許的資料夾、沒改 Contracts → commit → push 分支 → 等 CI
+   CI 紅燈：把錯誤訊息交回原作者修（寫碼模型），最多 3 次；還不行由 Claude 接手或升級模型
+4. CI 綠燈 → 交叉審查（read-only，在對方的 worktree 裡）
+   AGY 審 m<N>-codex：agy runner, "Gemini Neon (XHigh)", read-only
+   Codex 審 m<N>-agy：codex runner --kind review, gpt-6.3-astra, high, read-only
+5. Claude 合併兩份審查：去重、去誤報、分成「必修 / 可延後」，可延後的記到 plan.md
+6. 必修交回原作者修 → CI → 只審修正的 diff；最多 2 輪，仍有爭議由 Claude 裁決
+7. 開 PR 合併進 main（合併前問你）→ 移除 worktree → 下一個里程碑
 ```
 
-## 5. 品質關卡
+## 5. 審查提示（兩邊共用）
 
-- 每份任務單都列出它對應的 RFP 條目編號（例如 #17、#25），審查者用這些條目逐條對照。
-- 審查回報的格式統一：`檔案:行號 / 嚴重度 / 違反哪條 / 失敗情境`，方便 Claude 合併。
-- 座標方向測試（`plan.md` §2.1）和旋轉 spike 排在 M1 的最前面，因為 RFP §9 把這兩項列為最常見的隱性失敗。
+審查者會拿到：任務單、`git diff main...m<N>-<agent>`、Contracts，以及對應的 RFP 條目原文。要求：
 
-## 6. 驗證方式：本機只審查，編譯交給 GitHub Actions（使用者決定）
+1. 逐條對照 RFP 條目：做到、沒做到、做錯。
+2. 正確性：座標方向、單位（秒還是幀）、邊界（切點、第一幀和最後一幀）、Vision/AVFoundation/Metal 的 API 用法。
+3. 會造成資料遺失或輸出壞檔的錯誤處理（#8、#42、#44、N4）。
+4. CI 抓不到的執行期問題，例如 HDR metadata 是否真的複製、音訊是否真的直通。
+5. 不確定某個 Apple API 的行為就標「待確認」，不能直接放過。
 
-這台機器不編譯。程式推上 GitHub 後，由 macOS runner 編譯和跑測試：
+回報格式：`檔案:行號 | 必修/建議 | RFP 條目 | 問題 | 失敗情境`。不要回報風格問題。
 
-- **CI 設定**（M1 第一個任務，由 Claude 寫）：`.github/workflows/build.yml`，用 `macos-15` runner，對 Swift package 跑 `swift build` + `swift test`，對 app 跑 `xcodebuild build`。
-- **Metal 測試**：GitHub 的 macOS runner 是虛擬機，GPU/Metal 支援可能不完整。需要 Metal 的測試在拿不到 `MTLCreateSystemDefaultDevice()` 時要標成 skip，不能讓 CI 一直紅燈。真正的 Metal 驗證留到 M4 在實機上做。
-- **進入流程**：每輪審查前先看 CI 結果。編譯錯誤直接交回原作者修，不浪費高階模型去審一份編譯不過的程式。
-- **審查仍要抓 API 誤用**：CI 只能抓編譯錯誤和測試失敗。Vision 座標方向、Metal 取樣、HDR metadata 這類執行期問題，還是要靠審查和 M4 的實機驗收。
-- **費用提醒**：private repo 的 macOS runner 分鐘數以 10 倍計費。
+## 6. 安全
 
-## 7. 已確認的決定
+- AGY 的 `workspace-write` **沒有檔案系統沙盒**，可以執行任何指令，並以 root 身分執行。
+- 這台機器的 gh token 有 `repo` 和 `workflow` 權限：AGY 理論上可以 push、改 CI，甚至刪除 repo。
+- 做法：AGY 寫碼期間，Claude 先把 `~/.config/gh/hosts.yml` 改名移開，工作結束後再改回來。worktree 也不設 push 用的憑證。
+- Codex 的 `workspace-write` 是真的沙盒，限制在它自己的 worktree 內。
 
-- git：已 `git init`，`main` 為主分支，Codex/AGY 各用 `m<N>-codex` / `m<N>-agy` 分支。
-- 寫碼 sandbox：`workspace-write`；審查一律 `read-only`。
-- GitHub：https://github.com/echoapus/EmotionDamage（private）。之後每次 push 前先詢問。
+## 7. 驗證層級（誰能證明什麼）
+
+| 層級 | 能抓到 | 抓不到 |
+|---|---|---|
+| 交叉審查 | 邏輯錯誤、RFP 漏項、API 誤用 | 實際行為 |
+| GitHub Actions（macos-15 VM） | 編譯錯誤；純邏輯單元測試；用合成影片跑的 Vision 位移測試、旋轉、音訊直通、sidecar 重用 | Metal 可能沒有 GPU（測試要能 skip）；速度和記憶體數字不代表 M5 |
+| 你的 Mac（M4） | N1–N3 效能、A1–A13 真實影片驗收、首次使用者測試 | — |
+
+M4 一定要有人在實機上跑。RFP §6.2 要求在 base M5 上量效能數據，CI 無法取代。
+
+CI 費用：private repo 的 macOS 分鐘以 10 倍計費。workflow 只在功能分支 push 和 PR 時觸發，並設定 `concurrency` 取消舊的執行。
+
+## 8. 需要你決定
+
+1. AGY 寫碼期間，我把 gh 憑證暫時移開，可以嗎？
+2. `m<N>-*` 功能分支允許我直接 push（觸發 CI），只有合併進 `main` 前才問你，可以嗎？
+3. M4 的效能與真實影片驗收由你在 Mac 上跑，可以嗎？RFP 提到測試影片 A1–A13 由需求方提供，請確認到時你手上會有。
