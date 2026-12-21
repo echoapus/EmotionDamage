@@ -99,7 +99,7 @@ private func detrendedAmplitude(_ values: [Double]) -> Double {
     for i in 0..<50 { #expect(first.transforms[i] == second.transforms[i]) }
 
     var changedBefore = original
-    changedBefore[0].motion = Similarity(tx: 10)
+    changedBefore[49].motion = Similarity(tx: 10)
     let third = TrajectoryPlanner.plan(frames: changedBefore, cuts: [50], frameRate: frameRate, settings: settings)
     for i in 50..<100 { #expect(first.transforms[i] == third.transforms[i]) }
 

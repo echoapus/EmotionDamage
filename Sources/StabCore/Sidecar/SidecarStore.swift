@@ -36,6 +36,7 @@ public enum SidecarStore {
         let adjacent = sidecarURL(for: video)
         do {
             try data.write(to: adjacent, options: .atomic)
+            try? FileManager.default.removeItem(at: fallbackURL(for: sidecar.fingerprint))
             return adjacent
         } catch {
             guard isLocationNotWritable(error) else { throw error }
@@ -56,9 +57,17 @@ public enum SidecarStore {
     private static func isLocationNotWritable(_ error: Error) -> Bool {
         let error = error as NSError
         if error.domain == NSCocoaErrorDomain {
-            return error.code == CocoaError.Code.fileWriteNoPermission.rawValue ||
-                error.code == CocoaError.Code.fileWriteVolumeReadOnly.rawValue
+            if error.code == CocoaError.Code.fileWriteNoPermission.rawValue ||
+                error.code == CocoaError.Code.fileWriteVolumeReadOnly.rawValue {
+                return true
+            }
         }
-        return error.domain == NSPOSIXErrorDomain && [EACCES, EPERM, EROFS].contains(error.code)
+        if error.domain == NSPOSIXErrorDomain && [Int(EACCES), Int(EPERM), Int(EROFS)].contains(error.code) {
+            return true
+        }
+        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return isLocationNotWritable(underlying)
+        }
+        return false
     }
 }

@@ -84,3 +84,49 @@ private func fingerprint() -> Fingerprint {
 
     #expect(SidecarStore.load(for: video, expecting: fingerprint) == fallbackSidecar)
 }
+
+@Test func writableAdjacentSidecarRemovesStaleFallback() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let fingerprint = fingerprint()
+    let fallback = SidecarStore.fallbackURL(for: fingerprint)
+    defer { try? FileManager.default.removeItem(at: fallback) }
+    try FileManager.default.createDirectory(at: fallback.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("stale".utf8).write(to: fallback)
+
+    let analysis = AnalysisResult(frames: [], detectedCuts: [], analysisWidth: 1, analysisHeight: 1)
+    let sidecar = Sidecar(fingerprint: fingerprint, analysis: analysis, nominalFrameRate: 30)
+    let video = directory.appendingPathComponent("clip.mov")
+    #expect(try SidecarStore.save(sidecar, for: video) == SidecarStore.sidecarURL(for: video))
+    #expect(!FileManager.default.fileExists(atPath: fallback.path))
+}
+
+@Test func nonWritableVideoFolderFallsBackAndLoads() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let fingerprint = fingerprint()
+    let fallback = SidecarStore.fallbackURL(for: fingerprint)
+    defer { try? FileManager.default.removeItem(at: fallback) }
+    try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: directory.path)
+    defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path) }
+
+    let analysis = AnalysisResult(frames: [], detectedCuts: [], analysisWidth: 1, analysisHeight: 1)
+    let sidecar = Sidecar(fingerprint: fingerprint, analysis: analysis, nominalFrameRate: 30)
+    let video = directory.appendingPathComponent("clip.mov")
+    #expect(try SidecarStore.save(sidecar, for: video) == fallback)
+    #expect(SidecarStore.load(for: video, expecting: fingerprint) == sidecar)
+}
+
+@Test func nonexistentVideoFolderDoesNotFallBack() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let fingerprint = fingerprint()
+    defer { try? FileManager.default.removeItem(at: SidecarStore.fallbackURL(for: fingerprint)) }
+    let missing = directory.appendingPathComponent("missing")
+    let analysis = AnalysisResult(frames: [], detectedCuts: [], analysisWidth: 1, analysisHeight: 1)
+    let sidecar = Sidecar(fingerprint: fingerprint, analysis: analysis, nominalFrameRate: 30)
+
+    #expect(throws: Error.self) {
+        try SidecarStore.save(sidecar, for: missing.appendingPathComponent("clip.mov"))
+    }
+}
