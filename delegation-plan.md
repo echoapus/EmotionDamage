@@ -95,7 +95,13 @@ Tests/StabCoreTests/
 
 回報格式：`檔案:行號 | 必修/建議 | RFP 條目 | 問題 | 失敗情境`。不要回報風格問題。
 
-## 6. 安全：所有寫入限制在專案資料夾內（使用者要求；gh 憑證不移動）
+## 6. 安全：除了 LLM 和 GitHub，任何東西都不離開專案資料夾（使用者要求；gh 憑證不移動）
+
+允許離開的只有兩項：
+1. **LLM**：Codex、AGY 呼叫各自的模型 API，以及寫入它們自己的 `~/.codex`、`~/.gemini`。
+2. **GitHub**：Claude push 到 private repo `echoapus/EmotionDamage`，讓 CI 編譯。
+
+其他一律留在專案內：檔案寫入、暫存檔、工作紀錄，以及 agent 執行的指令所產生的網路連線。
 
 **問題**：cc-suite 會把 AGY 的 `workspace-write` 轉成 `--dangerously-skip-permissions`，等於沒有檔案系統沙盒，而且以 root 執行。Codex 的沙盒只限制寫入，不限制讀取。cc-suite 的工作紀錄預設寫在專案外（`~/.claude/plugins/data/...`）。
 
@@ -110,7 +116,12 @@ Tests/StabCoreTests/
 | Codex 額外設定 | 再加上 Codex 自己的沙盒，並關掉 `/tmp` 寫入（`sandbox_workspace_write.exclude_slash_tmp=true`），網路維持預設關閉 |
 | Claude 自己 | 也只寫專案資料夾，不使用專案外的暫存目錄。push 到 GitHub 是網路動作，照 §8 的授權進行 |
 
-**無法避免的例外，需要你同意**：AGY 和 Codex 的 CLI 本身要寫自己的登入與對話紀錄（`~/.gemini`、`~/.codex`）。如果不允許，它們無法登入，也無法執行。在沙盒內只開放這兩個資料夾可寫，其他一律唯讀。
+**LLM 例外（已同意）**：沙盒內只開放 `~/.gemini`、`~/.codex` 可寫，其他一律唯讀。
+
+**網路**：
+- Codex：它的沙盒預設就禁止 agent 執行的指令連網，只有 Codex 自己能連到 OpenAI。
+- AGY：AGY 本身要連到 Gemini，而它執行的指令和它在同一個網路環境裡，`bwrap` 無法只放行特定網域。要真正做到「只有 LLM 能出去」，做法是讓 AGY 跑在沒有網路的沙盒裡（`--unshare-net`），由專案內的一個小代理程式，透過 unix socket 只轉送到 Gemini 的網域。這要先測試才知道 AGY 能不能走代理。
+- 在代理做好之前，AGY 只做唯讀審查，不寫碼。
 
 **如果 `bwrap` 在這台機器上跑不起來**：AGY 只做唯讀審查，所有程式碼改由 Codex 寫，因為 Codex 的寫入有自己的沙盒限制。
 
@@ -128,7 +139,6 @@ CI 費用：private repo 的 macOS 分鐘以 10 倍計費。workflow 只在功�
 
 ## 8. 需要你決定
 
-1. 可以讓我在專案內測試沙盒嗎？測試只會在沙盒內列出目錄、在專案內建一個測試檔再刪掉，不會碰專案外的任何東西。
-2. AGY 和 Codex 自己的狀態資料夾（`~/.gemini`、`~/.codex`）可以當成例外，讓它們寫入嗎？
-3. `m<N>-*` 功能分支允許我直接 push（觸發 CI），只有合併進 `main` 前才問你，可以嗎？
-4. M4 的效能與真實影片驗收由你在 Mac 上跑，可以嗎？RFP 提到測試影片 A1–A13 由需求方提供，請確認到時你手上會有。
+1. 可以讓我在專案內測試沙盒和 AGY 的網路代理嗎？測試只在沙盒內列出目錄、在專案內建一個測試檔再刪掉，並讓 AGY 回答一句話，確認它只能連到 Gemini。
+2. `m<N>-*` 功能分支允許我直接 push（觸發 CI），只有合併進 `main` 前才問你，可以嗎？
+3. M4 的效能與真實影片驗收由你在 Mac 上跑，可以嗎？RFP 提到測試影片 A1–A13 由需求方提供，請確認到時你手上會有。
