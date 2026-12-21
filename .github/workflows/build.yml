@@ -1,6 +1,6 @@
 name: build
 
-# Manual only until all milestones are done (user decision 2026-12-21): run from the Actions tab
+# Manual only; run once when M3 is done (user decision 2026-12-21): run from the Actions tab
 # or `gh workflow run build.yml --ref <branch>`.
 on:
   workflow_dispatch:

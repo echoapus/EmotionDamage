@@ -129,7 +129,9 @@ Tests/StabCoreTests/
 
 ## 6.5 CI 暫停（使用者決定，2026-12-21）
 
-所有里程碑完成之前不跑線上 CI，只靠交叉審查。workflow 改成只能手動觸發（`workflow_dispatch`），push 不會自動執行。最後一次性手動跑 CI，把累積的編譯錯誤一起修掉。
+平時不跑線上 CI，只靠交叉審查。workflow 改成只能手動觸發（`workflow_dispatch`），push 不會自動執行。
+
+**M3 完成時手動跑一次 CI**（`gh workflow run build.yml --ref main`），把 M1–M3 累積的編譯錯誤和測試失敗一起修掉，綠燈後才進入 M4。
 
 ## 7. 驗證層級（誰能證明什麼）
 
