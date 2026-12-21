@@ -72,6 +72,7 @@ Tests/StabCoreTests/
    都透過 §6 的沙盒包裝執行，CLAUDE_PLUGIN_DATA=<專案>/.agent-state
    cd .worktrees/codex && codex runner --kind implement  (gpt-reserve, medium, workspace-write)
    cd .worktrees/agy   && agy runner   --kind agy        ("Gemini Carbon (Medium)", workspace-write)
+   AGY 的寫碼與修正提示一律以 tasks/AGY-RULES.md 開頭（不上網搜尋、先寫檔、不確定的 API 標 // VERIFY:）
 3. Claude：確認只動了允許的資料夾、沒改 Contracts → 在本機 commit（**不 push 功能分支、不跑 CI**，使用者決定 2026-12-21）
 4. 交叉審查（read-only，在對方的 worktree 裡；審查者同時負責「能不能編譯、測試會不會過」）
    AGY 審 m<N>-codex：agy runner, "Gemini Neon (XHigh)", read-only
