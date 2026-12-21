@@ -3,6 +3,7 @@ import Foundation
 
 public enum TrajectoryPlanner {
     public static func plan(frames: [FrameMotion], cuts: [Int], frameRate: Double,
+                            aspectRatio: Double,
                             settings: StabilizationSettings) -> CorrectionPlan {
         guard !frames.isEmpty else {
             return CorrectionPlan(transforms: [], requiredCropPercent: 0, clampedFrames: [])
@@ -12,7 +13,7 @@ public enum TrajectoryPlanner {
         let crop = min(max(settings.cropPercent, StabilizationSettings.cropRange.lowerBound),
                        StabilizationSettings.cropRange.upperBound)
         let zoom = 1 / (1 - crop / 100)
-        var transforms = [Similarity](repeating: .identity, count: frames.count)
+        var corrections = [Similarity](repeating: .identity, count: frames.count)
         var start = 0
 
         for end in (1...frames.count).filter({ $0 == frames.count || boundaries.contains($0) }) {
@@ -32,14 +33,67 @@ public enum TrajectoryPlanner {
             }
 
             for i in shot.indices {
-                let correction = smoothed[i].composed(after: raw[i].inverse)
-                transforms[start + i] = Similarity(logScale: log(zoom)).composed(after: correction)
+                corrections[start + i] = smoothed[i].composed(after: raw[i].inverse)
             }
             start = end
         }
 
-        // M2: compute required crop and clamp transforms that exceed it.
-        return CorrectionPlan(transforms: transforms, requiredCropPercent: 0, clampedFrames: [])
+        let requiredCrop = corrections.map { requiredCrop(for: $0, aspectRatio: aspectRatio) }.max() ?? 0
+        var clampedFrames: [Int] = []
+        for i in corrections.indices where !borderless(corrections[i], crop: crop, aspectRatio: aspectRatio) {
+            var lower = 0.0
+            var upper = 1.0
+            for _ in 0..<40 {
+                let alpha = (lower + upper) / 2
+                if borderless(scaled(corrections[i], by: alpha), crop: crop, aspectRatio: aspectRatio) {
+                    lower = alpha
+                } else {
+                    upper = alpha
+                }
+            }
+            corrections[i] = scaled(corrections[i], by: lower)
+            clampedFrames.append(i)
+        }
+
+        let transforms = corrections.map { Similarity(logScale: log(zoom)).composed(after: $0) }
+        return CorrectionPlan(transforms: transforms, requiredCropPercent: requiredCrop,
+                              clampedFrames: clampedFrames)
+    }
+
+    private static func requiredCrop(for correction: Similarity, aspectRatio: Double) -> Double {
+        guard !borderless(correction, crop: 0, aspectRatio: aspectRatio) else { return 0 }
+        guard borderless(correction, crop: 20, aspectRatio: aspectRatio) else { return 20 }
+        var lower = 0.0
+        var upper = 20.0
+        for _ in 0..<40 {
+            let crop = (lower + upper) / 2
+            if borderless(correction, crop: crop, aspectRatio: aspectRatio) {
+                upper = crop
+            } else {
+                lower = crop
+            }
+        }
+        return upper
+    }
+
+    private static func borderless(_ correction: Similarity, crop: Double, aspectRatio: Double) -> Bool {
+        let zoom = 1 / (1 - crop / 100)
+        let transform = Similarity(logScale: log(zoom)).composed(after: correction).inverse
+        let halfWidth = aspectRatio / 2
+        for x in [-halfWidth, halfWidth] {
+            for y in [-0.5, 0.5] {
+                let point = transform.apply(SIMD2(x, y))
+                if abs(point.x) > halfWidth + 1e-9 || abs(point.y) > 0.5 + 1e-9 {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    private static func scaled(_ value: Similarity, by alpha: Double) -> Similarity {
+        Similarity(tx: alpha * value.tx, ty: alpha * value.ty,
+                   rotation: alpha * value.rotation, logScale: alpha * value.logScale)
     }
 
     private static func trajectory(for shot: [FrameMotion]) -> [Similarity] {
