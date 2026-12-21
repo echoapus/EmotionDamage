@@ -395,7 +395,7 @@ private func assertVisionAvailable(_ result: AnalysisResult) -> Bool {
         } catch let error as StabilizeError {
             switch error {
             case .rejected(let reason):
-                #expect(!reason.isEmpty)
+                #expect(reason.lowercased().contains("rotat"), "rejection should name the rotation, got: \(reason)")
             default:
                 Issue.record("Expected StabilizeError.rejected for non-quarter-turn transform, got \(error)")
             }

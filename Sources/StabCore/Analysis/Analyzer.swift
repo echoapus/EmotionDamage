@@ -37,6 +37,7 @@ public enum Analyzer {
         do {
             videoTracks = try await asset.loadTracks(withMediaType: .video)
         } catch {
+            if Task.isCancelled { throw StabilizeError.cancelled }
             throw StabilizeError.failed("Failed loading video track for analysis: \(error.localizedDescription)")
         }
         if Task.isCancelled {
@@ -108,6 +109,7 @@ public enum Analyzer {
         ])
 
         var sequenceHandler = VNSequenceRequestHandler()
+        var gapBeforeNextFrame = false
         var trackRequest = VNTrackHomographicImageRegistrationRequest() // VERIFY: confirm VNTrackHomographicImageRegistrationRequest() availability and behavior with VNSequenceRequestHandler on macOS 15.
 
         var frames: [FrameMotion] = []
@@ -178,6 +180,13 @@ public enum Analyzer {
                             failed: true,
                             failureReason: frameErrors.joined(separator: "; ")
                         ))
+                        // The next frame must not measure motion across this gap (it would double-count
+                        // the carried-forward motion): restart tracking like a shot start.
+                        previousDisplayImage = nil
+                        previousFeaturePrint = nil
+                        sequenceHandler = VNSequenceRequestHandler()
+                        trackRequest = VNTrackHomographicImageRegistrationRequest()
+                        gapBeforeNextFrame = true
                         if probe.durationSeconds > 0 {
                             progress(min(1.0, max(0.0, timeSeconds / probe.durationSeconds)))
                         }
@@ -257,6 +266,10 @@ public enum Analyzer {
 
                     // First decodable image frame initializes the stateful tracker and starts shot 0 with identity motion.
                     if previousDisplayImage == nil {
+                        if gapBeforeNextFrame {
+                            frameErrors.append("frame \(frameIndex): motion not measured (previous frame had no image)")
+                            gapBeforeNextFrame = false
+                        }
                         do {
                             try performSequenceRequest(
                                 trackRequest,
@@ -390,6 +403,8 @@ public enum Analyzer {
                             throw StabilizeError.cancelled
                         }
 
+                        // By design, a registration failure AT a detected cut is expected (the scene changed)
+                        // and does not mark the frame failed; other errors (feature print, tracker reset) do.
                         lastValidMotion = .identity
                         let cutFailed = !frameErrors.isEmpty
                         frames.append(FrameMotion(
@@ -606,6 +621,8 @@ public enum Analyzer {
             )
         }
 
+        // CIContext.render(_:toBitmap:...) reports no error. The averaged image of opaque frames has
+        // alpha > 0, so alpha still 0 afterwards means nothing was rendered.
         var pixel = [UInt8](repeating: 0, count: 4)
         context.render(
             avgImage,
@@ -616,6 +633,9 @@ public enum Analyzer {
             colorSpace: nil
         )
 
+        guard pixel[3] > 0 else {
+            throw ResidualComputationError.failed("CIAreaAverage render produced no output (alpha 0)")
+        }
         let luma = 0.2126 * Double(pixel[0]) + 0.7152 * Double(pixel[1]) + 0.0722 * Double(pixel[2])
         let residual = min(1.0, max(0.0, luma / 255.0))
         guard residual.isFinite else {
