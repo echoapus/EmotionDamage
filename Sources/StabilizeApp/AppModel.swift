@@ -265,21 +265,9 @@ final class AppModel: ObservableObject {
                     cutsRemoved: preservedRemoved
                 )
 
-                let saveTask = Task.detached(priority: .userInitiated) {
-                    try SidecarStore.save(builtSidecar, for: url)
-                }
-                _ = try await withTaskCancellationHandler {
-                    try await saveTask.value
-                } onCancel: {
-                    saveTask.cancel()
-                }
-                try Task.checkCancellation()
-
-                guard self.sourceGeneration == srcGen,
-                      self.operationGeneration == opGen,
-                      self.sourceURL == url else {
-                    return
-                }
+                // Saved synchronously on the main actor (small JSON), like the cut edits, so sidecar
+                // writes are serialized and a stale save can never land after a newer edit.
+                _ = try SidecarStore.save(builtSidecar, for: url)
 
                 self.fingerprint = fp
                 self.sidecar = builtSidecar
