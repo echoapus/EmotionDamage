@@ -8,7 +8,7 @@ public enum Resampler {
 
     static let metalSource: String = """
     #include <metal_stdlib>
-    #include <CoreImage/CIKernelMetalLib.h>
+    #include <CoreImage/CoreImage.h>
     using namespace metal;
 
     constant float kResamplerPi = 3.14159265358979323846f;
@@ -37,7 +37,7 @@ public enum Resampler {
         return (sin(pix) / pix) * (sin(pix3) / pix3);
     }
 
-    extern "C" float4 bicubicResample(
+    [[ stitchable ]] float4 bicubicResample(
         coreimage::sampler src,
         float4 invLinear,
         float2 invTrans,
@@ -67,12 +67,11 @@ public enum Resampler {
             }
             acc += wyArr[j] * row;
         }
-        acc.xyz = max(acc.xyz, float3(0.0f));
         acc.w = clamp(acc.w, 0.0f, 1.0f);
         return acc;
     }
 
-    extern "C" float4 lanczosResample(
+    [[ stitchable ]] float4 lanczosResample(
         coreimage::sampler src,
         float4 invLinear,
         float2 invTrans,
@@ -111,7 +110,6 @@ public enum Resampler {
             }
             acc += (wy[j] * invSumY) * row;
         }
-        acc.xyz = max(acc.xyz, float3(0.0f));
         acc.w = clamp(acc.w, 0.0f, 1.0f);
         return acc;
     }
@@ -124,7 +122,7 @@ public enum Resampler {
 
     private static let kernels: CompiledKernels = {
         do {
-            // VERIFY: confirm CIKernel.kernels(withMetalString:) compiles CIKernelMetalLib.h extern "C" kernels at runtime under SwiftPM on macOS 15 without extra Metal flags.
+            // VERIFY: confirm CIKernel.kernels(withMetalString:) compiles [[ stitchable ]] kernels with <CoreImage/CoreImage.h> at runtime under SwiftPM on macOS 15.
             let loaded = try CIKernel.kernels(withMetalString: metalSource)
             let bicubic = loaded.first(where: { $0.name == "bicubicResample" })
                 ?? (loaded.count >= 1 ? loaded[0] : nil)

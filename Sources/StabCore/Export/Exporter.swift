@@ -69,6 +69,10 @@ public enum Exporter {
             )
         }
 
+        if probe.isHDR && (probe.transferFunction == nil || probe.transferFunction?.isEmpty == true) {
+            throw StabilizeError.rejected("HDR source has no transfer function tag; cannot preserve HDR")
+        }
+
         if probe.bitsPerComponent > 8 && codec == .h264 {
             throw StabilizeError.rejected(
                 "10-bit source cannot be exported as H.264 without converting to 8-bit; choose HEVC or ProRes"
@@ -83,11 +87,13 @@ public enum Exporter {
 
         let fileType = try resolveOutputFileType(for: destination, codec: codec)
         let destDir = destination.deletingLastPathComponent()
-        guard FileManager.default.fileExists(atPath: destDir.path) else {
+        var destDirIsDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: destDir.path, isDirectory: &destDirIsDirectory),
+              destDirIsDirectory.boolValue else {
             throw StabilizeError.rejected("Destination folder does not exist: \(destDir.path)")
         }
 
-        let partialURL = makePartialURL(for: destination)
+        let colorProperties = try resolvedColorProperties(from: probe)
 
         let asset = AVURLAsset(url: source, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         let videoTracks: [AVAssetTrack]
@@ -125,25 +131,33 @@ public enum Exporter {
         var audioFormatHints: [CMFormatDescription?] = []
         audioFormatHints.reserveCapacity(audioTracks.count)
         for audioTrack in audioTracks {
+            let descs: [CMFormatDescription]
             do {
-                let descs = try await audioTrack.load(.formatDescriptions)
-                audioFormatHints.append(descs.first)
+                descs = try await audioTrack.load(.formatDescriptions)
             } catch {
                 if Task.isCancelled { throw StabilizeError.cancelled }
                 throw StabilizeError.failed(
                     "Failed loading format description for audio track \(audioTrack.trackID): \(error.localizedDescription)"
                 )
             }
+            if descs.first == nil && fileType != .mov {
+                throw StabilizeError.rejected(
+                    "Audio track \(audioTrack.trackID) has no format description and cannot be passed through into \(fileType.rawValue) container."
+                )
+            }
+            audioFormatHints.append(descs.first)
         }
 
         if Task.isCancelled {
             throw StabilizeError.cancelled
         }
 
-        // Remove any leftover stale partial file from a prior crashed process (never touches destination).
-        if pathExists(partialURL) {
-            try? FileManager.default.removeItem(at: partialURL)
+        let partialURL = makePartialURL(for: destination)
+        guard !pathExists(partialURL) else {
+            throw StabilizeError.failed("Temporary partial export path already exists: \(partialURL.path)")
         }
+
+        var didCreatePartialFile = false
 
         do {
             let reader: AVAssetReader
@@ -153,9 +167,15 @@ public enum Exporter {
                 throw StabilizeError.failed("Could not create AVAssetReader: \(error.localizedDescription)")
             }
 
-            let pixelFormat: OSType = (probe.bitsPerComponent > 8 || probe.isHDR)
-                ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-                : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            let pixelFormat: OSType
+            if codec == .prores422 {
+                // VERIFY: confirm kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange is accepted by AVAssetReaderVideoCompositionOutput on macOS 15.
+                pixelFormat = kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
+            } else if probe.bitsPerComponent > 8 || probe.isHDR {
+                pixelFormat = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            } else {
+                pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            }
 
             let videoReaderOutput = AVAssetReaderVideoCompositionOutput(
                 videoTracks: [videoTrack],
@@ -182,19 +202,19 @@ public enum Exporter {
                 audioReaderOutputs.append(audioOutput)
             }
 
+            let videoWriterSettings = buildVideoWriterSettings(
+                codec: codec,
+                probe: probe,
+                sourceVideoFormat: sourceVideoFormat,
+                colorProperties: colorProperties
+            )
+
             let writer: AVAssetWriter
             do {
                 writer = try AVAssetWriter(outputURL: partialURL, fileType: fileType)
             } catch {
                 throw StabilizeError.failed("Could not create AVAssetWriter: \(error.localizedDescription)")
             }
-
-            let videoWriterSettings = try buildVideoWriterSettings(
-                codec: codec,
-                probe: probe,
-                sourceVideoFormat: sourceVideoFormat,
-                fileType: fileType
-            )
 
             let videoWriterInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoWriterSettings)
             videoWriterInput.expectsMediaDataInRealTime = false
@@ -229,6 +249,9 @@ public enum Exporter {
 
             progress(0.0)
 
+            // startWriting() creates partialURL on disk; mark didCreatePartialFile immediately before calling it
+            // so even a partial creation failure cleans up only this unique file.
+            didCreatePartialFile = true
             guard writer.startWriting() else {
                 let msg = writer.error?.localizedDescription ?? "unknown writer error"
                 throw StabilizeError.failed("AVAssetWriter failed to start writing: \(msg)")
@@ -246,72 +269,34 @@ public enum Exporter {
                 throw StabilizeError.cancelled
             }
 
-            // Prefetch at most one initial sample per stream so session start time handles any negative priming PTS
-            // while defaulting to .zero to preserve exact source presentation timestamps.
+            // Composition output timeline starts at .zero (do not shift session start to negative audio priming PTS).
+            writer.startSession(atSourceTime: .zero)
+
             var channels: [PumpChannel] = []
             channels.reserveCapacity(1 + audioTracks.count)
-
-            let firstVideoSample = videoReaderOutput.copyNextSampleBuffer()
-            if firstVideoSample == nil && reader.status == .failed {
-                reader.cancelReading()
-                writer.cancelWriting()
-                let msg = reader.error?.localizedDescription ?? "unknown reader failure"
-                throw StabilizeError.failed("Video composition reader failed on initial frame: \(msg)")
-            }
             channels.append(
                 PumpChannel(
                     label: "video",
                     isVideo: true,
                     output: videoReaderOutput,
-                    input: videoWriterInput,
-                    prefetchedSample: firstVideoSample
+                    input: videoWriterInput
                 )
             )
-
             for (index, audioOutput) in audioReaderOutputs.enumerated() {
-                if Task.isCancelled {
-                    channels.removeAll()
-                    reader.cancelReading()
-                    writer.cancelWriting()
-                    throw StabilizeError.cancelled
-                }
-                let firstAudioSample = audioOutput.copyNextSampleBuffer()
-                if firstAudioSample == nil && reader.status == .failed {
-                    channels.removeAll()
-                    reader.cancelReading()
-                    writer.cancelWriting()
-                    let msg = reader.error?.localizedDescription ?? "unknown reader failure"
-                    throw StabilizeError.failed(
-                        "Audio reader failed on track \(audioTracks[index].trackID): \(msg)"
-                    )
-                }
                 channels.append(
                     PumpChannel(
                         label: "audio track \(audioTracks[index].trackID)",
                         isVideo: false,
                         output: audioOutput,
-                        input: audioWriterInputs[index],
-                        prefetchedSample: firstAudioSample
+                        input: audioWriterInputs[index]
                     )
                 )
             }
-
-            var sessionStart: CMTime = .zero
-            for ch in channels {
-                if let sample = ch.prefetchedSample {
-                    let pts = CMSampleBufferGetPresentationTimeStamp(sample)
-                    if pts.isNumeric && CMTimeCompare(pts, sessionStart) < 0 {
-                        sessionStart = pts
-                    }
-                }
-            }
-            writer.startSession(atSourceTime: sessionStart)
 
             try await runStreamingPump(
                 reader: reader,
                 writer: writer,
                 channels: channels,
-                partialURL: partialURL,
                 durationSeconds: probe.durationSeconds,
                 nominalFrameRate: probe.nominalFrameRate,
                 progress: progress
@@ -329,7 +314,13 @@ public enum Exporter {
                 throw StabilizeError.failed("Asset reader failed during export: \(msg)")
             }
 
-            await finishWriter(writer)
+            if writer.status == .failed {
+                let msg = writer.error?.localizedDescription ?? "unknown writer failure"
+                throw StabilizeError.failed("Asset writer failed during export: \(msg)")
+            }
+
+            // VERIFY: confirm native async AVAssetWriter.finishWriting() is available without deprecation warnings on macOS 15.
+            await writer.finishWriting()
 
             if Task.isCancelled {
                 throw StabilizeError.cancelled
@@ -342,14 +333,15 @@ public enum Exporter {
 
             do {
                 try FileManager.default.moveItem(at: partialURL, to: destination)
+                didCreatePartialFile = false
             } catch {
                 throw StabilizeError.failed("Failed moving completed export to destination: \(error.localizedDescription)")
             }
 
             progress(1.0)
         } catch {
-            if pathExists(partialURL) {
-                try? FileManager.default.removeItem(at: partialURL)
+            if didCreatePartialFile {
+                removeCreatedPartialFile(at: partialURL)
             }
             throw error
         }
@@ -361,16 +353,14 @@ public enum Exporter {
         codec: ExportCodec,
         probe: ProbeResult,
         sourceVideoFormat: CMFormatDescription?,
-        fileType: AVFileType
-    ) throws -> [String: Any] {
+        colorProperties: [String: Any]
+    ) -> [String: Any] {
         let outWidth = max(2, Int(probe.displaySize.width.rounded()))
         let outHeight = max(2, Int(probe.displaySize.height.rounded()))
-        let colorProperties = resolvedColorProperties(from: probe)
 
         var settings: [String: Any]
         if let preset = selectOutputSettingsPreset(for: codec),
            let assistant = AVOutputSettingsAssistant(preset: preset) {
-            assistant.outputFileType = fileType
             if let sourceVideoFormat {
                 assistant.sourceVideoFormat = sourceVideoFormat
             }
@@ -472,9 +462,24 @@ public enum Exporter {
         return bestPreset
     }
 
-    private static func resolvedColorProperties(from probe: ProbeResult) -> [String: Any] {
-        let primaries = probe.colorPrimaries
-            ?? (probe.isHDR ? AVVideoColorPrimaries_ITU_R_2020 : AVVideoColorPrimaries_ITU_R_709_2)
+    private static func resolvedColorProperties(from probe: ProbeResult) throws -> [String: Any] {
+        if probe.isHDR {
+            guard let transfer = probe.transferFunction, !transfer.isEmpty else {
+                throw StabilizeError.rejected("HDR source has no transfer function tag; cannot preserve HDR")
+            }
+            let primaries = probe.colorPrimaries ?? AVVideoColorPrimaries_ITU_R_2020
+            let matrix = probe.yCbCrMatrix
+                ?? (primaries == AVVideoColorPrimaries_ITU_R_2020
+                    ? AVVideoYCbCrMatrix_ITU_R_2020
+                    : AVVideoYCbCrMatrix_ITU_R_709_2)
+            return [
+                AVVideoColorPrimariesKey: primaries,
+                AVVideoTransferFunctionKey: transfer,
+                AVVideoYCbCrMatrixKey: matrix
+            ]
+        }
+
+        let primaries = probe.colorPrimaries ?? AVVideoColorPrimaries_ITU_R_709_2
         let transfer = probe.transferFunction ?? AVVideoTransferFunction_ITU_R_709_2
         let matrix = probe.yCbCrMatrix
             ?? (primaries == AVVideoColorPrimaries_ITU_R_2020
@@ -495,21 +500,18 @@ public enum Exporter {
         let isVideo: Bool
         let output: AVAssetReaderOutput
         let input: AVAssetWriterInput
-        var prefetchedSample: CMSampleBuffer?
         var finished: Bool = false
 
         init(
             label: String,
             isVideo: Bool,
             output: AVAssetReaderOutput,
-            input: AVAssetWriterInput,
-            prefetchedSample: CMSampleBuffer?
+            input: AVAssetWriterInput
         ) {
             self.label = label
             self.isVideo = isVideo
             self.output = output
             self.input = input
-            self.prefetchedSample = prefetchedSample
         }
     }
 
@@ -538,7 +540,6 @@ public enum Exporter {
         private let reader: AVAssetReader
         private let writer: AVAssetWriter
         private let channels: [PumpChannel]
-        private let partialURL: URL
         private let durationSeconds: Double
         private let frameStep: Double
         private let progress: @Sendable (Double) -> Void
@@ -547,13 +548,13 @@ public enum Exporter {
 
         private var continuation: CheckedContinuation<Void, Error>?
         private var remainingChannels: Int
-        private var terminated = false
+        private var videoSamplesRead: Int = 0
+        private var terminated: Bool = false
 
         init(
             reader: AVAssetReader,
             writer: AVAssetWriter,
             channels: [PumpChannel],
-            partialURL: URL,
             durationSeconds: Double,
             nominalFrameRate: Double,
             progress: @escaping @Sendable (Double) -> Void,
@@ -563,7 +564,6 @@ public enum Exporter {
             self.reader = reader
             self.writer = writer
             self.channels = channels
-            self.partialURL = partialURL
             self.durationSeconds = durationSeconds
             self.frameStep = 1.0 / max(1.0, nominalFrameRate)
             self.progress = progress
@@ -576,13 +576,15 @@ public enum Exporter {
             queue.async {
                 self.continuation = continuation
                 if self.cancelFlag.isCancelled {
-                    self.terminateWithCancel()
+                    self.finishOnce(throwing: StabilizeError.cancelled)
+                    return
+                }
+                if let failure = self.currentFailureMessage(channelLabel: "startup") {
+                    self.finishOnce(throwing: StabilizeError.failed(failure))
                     return
                 }
                 if self.channels.isEmpty {
-                    self.terminated = true
-                    self.continuation = nil
-                    continuation.resume(returning: ())
+                    self.finishOnce(throwing: StabilizeError.failed("no video frames were read"))
                     return
                 }
                 for channel in self.channels {
@@ -595,44 +597,78 @@ public enum Exporter {
 
         func notifyTaskCancelled() {
             cancelFlag.markCancelled()
+            // Cancel directly from the cancellation handler rather than queueing behind reads on `queue`.
+            reader.cancelReading()
+            writer.cancelWriting()
             queue.async {
                 guard self.continuation != nil else { return }
-                self.terminateWithCancel()
+                self.finishOnce(throwing: StabilizeError.cancelled)
             }
         }
 
+        private func currentFailureMessage(channelLabel: String) -> String? {
+            if writer.status == .failed {
+                let msg = writer.error?.localizedDescription ?? "unknown writer error"
+                return "Asset writer failed on \(channelLabel): \(msg)"
+            }
+            if reader.status == .failed {
+                let msg = reader.error?.localizedDescription ?? "unknown reader error"
+                return "Asset reader failed on \(channelLabel): \(msg)"
+            }
+            if !cancelFlag.isCancelled {
+                if writer.status == .cancelled {
+                    let msg = writer.error?.localizedDescription ?? "writer cancelled unexpectedly"
+                    return "Asset writer failed on \(channelLabel): \(msg)"
+                }
+                if reader.status == .cancelled {
+                    let msg = reader.error?.localizedDescription ?? "reader cancelled unexpectedly"
+                    return "Asset reader failed on \(channelLabel): \(msg)"
+                }
+            }
+            return nil
+        }
+
         private func pump(_ channel: PumpChannel) {
-            guard !terminated, !channel.finished else { return }
+            guard !terminated else { return }
+
+            if cancelFlag.isCancelled {
+                finishOnce(throwing: StabilizeError.cancelled)
+                return
+            }
+            if let failure = currentFailureMessage(channelLabel: channel.label) {
+                finishOnce(throwing: StabilizeError.failed(failure))
+                return
+            }
+            guard !channel.finished else { return }
 
             while channel.input.isReadyForMoreMediaData {
                 if cancelFlag.isCancelled {
-                    terminateWithCancel()
+                    finishOnce(throwing: StabilizeError.cancelled)
+                    return
+                }
+                if let failure = currentFailureMessage(channelLabel: channel.label) {
+                    finishOnce(throwing: StabilizeError.failed(failure))
                     return
                 }
 
                 var shouldStopLoop = false
                 autoreleasepool {
-                    let nextSample: CMSampleBuffer?
-                    if let prefetched = channel.prefetchedSample {
-                        channel.prefetchedSample = nil
-                        nextSample = prefetched
-                    } else {
-                        nextSample = channel.output.copyNextSampleBuffer()
-                    }
+                    let nextSample = channel.output.copyNextSampleBuffer()
 
                     if cancelFlag.isCancelled {
-                        terminateWithCancel()
+                        finishOnce(throwing: StabilizeError.cancelled)
+                        shouldStopLoop = true
+                        return
+                    }
+                    if let failure = currentFailureMessage(channelLabel: channel.label) {
+                        finishOnce(throwing: StabilizeError.failed(failure))
                         shouldStopLoop = true
                         return
                     }
 
                     guard let sampleBuffer = nextSample else {
-                        if reader.status == .failed {
-                            let msg = reader.error?.localizedDescription ?? "unknown reader error"
-                            terminateWithFailure("Asset reader failed on \(channel.label): \(msg)")
-                        } else if writer.status == .failed {
-                            let msg = writer.error?.localizedDescription ?? "unknown writer error"
-                            terminateWithFailure("Asset writer failed on \(channel.label): \(msg)")
+                        if channel.isVideo && videoSamplesRead == 0 {
+                            finishOnce(throwing: StabilizeError.failed("no video frames were read"))
                         } else {
                             markChannelFinished(channel)
                         }
@@ -641,32 +677,39 @@ public enum Exporter {
                     }
 
                     let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-                    guard channel.input.append(sampleBuffer) else {
-                        if cancelFlag.isCancelled {
-                            terminateWithCancel()
-                        } else {
-                            let ptsDesc = pts.isNumeric ? String(format: "%.3f s", CMTimeGetSeconds(pts)) : "invalid PTS"
-                            let reason = writer.error?.localizedDescription
-                                ?? reader.error?.localizedDescription
-                                ?? "writer status \(writer.status.rawValue)"
-                            terminateWithFailure("Failed appending \(channel.label) sample at \(ptsDesc): \(reason)")
-                        }
-                        shouldStopLoop = true
-                        return
-                    }
-
-                    if channel.isVideo, durationSeconds > 0, pts.isNumeric {
-                        let t = CMTimeGetSeconds(pts)
-                        if t.isFinite {
-                            let fraction = min(0.99, max(0.0, (t + frameStep) / durationSeconds))
-                            progress(fraction)
-                        }
-                    }
+                    let appended = channel.input.append(sampleBuffer)
 
                     if cancelFlag.isCancelled {
-                        terminateWithCancel()
+                        finishOnce(throwing: StabilizeError.cancelled)
                         shouldStopLoop = true
                         return
+                    }
+                    if !appended {
+                        let ptsDesc = pts.isNumeric ? String(format: "%.3f s", CMTimeGetSeconds(pts)) : "invalid PTS"
+                        let reason = writer.error?.localizedDescription
+                            ?? reader.error?.localizedDescription
+                            ?? "writer status \(writer.status.rawValue), reader status \(reader.status.rawValue)"
+                        finishOnce(
+                            throwing: StabilizeError.failed("Failed appending \(channel.label) sample at \(ptsDesc): \(reason)")
+                        )
+                        shouldStopLoop = true
+                        return
+                    }
+                    if let failure = currentFailureMessage(channelLabel: channel.label) {
+                        finishOnce(throwing: StabilizeError.failed(failure))
+                        shouldStopLoop = true
+                        return
+                    }
+
+                    if channel.isVideo {
+                        videoSamplesRead += 1
+                        if durationSeconds > 0, pts.isNumeric {
+                            let t = CMTimeGetSeconds(pts)
+                            if t.isFinite {
+                                let fraction = min(0.99, max(0.0, (t + frameStep) / durationSeconds))
+                                progress(fraction)
+                            }
+                        }
                     }
                 }
 
@@ -674,54 +717,62 @@ public enum Exporter {
                     return
                 }
             }
+
+            if !terminated {
+                if cancelFlag.isCancelled {
+                    finishOnce(throwing: StabilizeError.cancelled)
+                } else if let failure = currentFailureMessage(channelLabel: channel.label) {
+                    finishOnce(throwing: StabilizeError.failed(failure))
+                }
+            }
         }
 
         private func markChannelFinished(_ channel: PumpChannel) {
-            guard !channel.finished else { return }
+            guard !terminated, !channel.finished else { return }
+            if let failure = currentFailureMessage(channelLabel: channel.label) {
+                finishOnce(throwing: StabilizeError.failed(failure))
+                return
+            }
             channel.finished = true
-            channel.prefetchedSample = nil
-            channel.input.markAsFinished()
+            if writer.status == .writing {
+                channel.input.markAsFinished()
+            }
             remainingChannels -= 1
-            if remainingChannels <= 0 && !terminated {
-                terminated = true
-                let cont = continuation
-                continuation = nil
+            if remainingChannels <= 0 {
+                if videoSamplesRead == 0 {
+                    finishOnce(throwing: StabilizeError.failed("no video frames were read"))
+                } else {
+                    finishOnce(throwing: nil)
+                }
+            }
+        }
+
+        private func finishOnce(throwing error: Error?) {
+            dispatchPrecondition(condition: .onQueue(queue))
+            guard !terminated else { return }
+            terminated = true
+
+            for ch in channels {
+                let wasFinished = ch.finished
+                ch.finished = true
+                if !wasFinished && writer.status == .writing {
+                    // VERIFY: confirm AVAssetWriterInput.markAsFinished() is safe while writer.status == .writing and must be skipped once writer.status is .failed or .cancelled to avoid NSInternalInconsistencyException.
+                    ch.input.markAsFinished()
+                }
+            }
+
+            if error != nil {
+                reader.cancelReading()
+                writer.cancelWriting()
+            }
+
+            let cont = continuation
+            continuation = nil
+            if let error {
+                cont?.resume(throwing: error)
+            } else {
                 cont?.resume(returning: ())
             }
-        }
-
-        private func terminateWithCancel() {
-            guard !terminated else { return }
-            terminated = true
-            for ch in channels {
-                ch.finished = true
-                ch.prefetchedSample = nil
-            }
-            reader.cancelReading()
-            writer.cancelWriting()
-            if Exporter.pathExists(partialURL) {
-                try? FileManager.default.removeItem(at: partialURL)
-            }
-            let cont = continuation
-            continuation = nil
-            cont?.resume(throwing: StabilizeError.cancelled)
-        }
-
-        private func terminateWithFailure(_ message: String) {
-            guard !terminated else { return }
-            terminated = true
-            for ch in channels {
-                ch.finished = true
-                ch.prefetchedSample = nil
-            }
-            reader.cancelReading()
-            writer.cancelWriting()
-            if Exporter.pathExists(partialURL) {
-                try? FileManager.default.removeItem(at: partialURL)
-            }
-            let cont = continuation
-            continuation = nil
-            cont?.resume(throwing: StabilizeError.failed(message))
         }
     }
 
@@ -729,7 +780,6 @@ public enum Exporter {
         reader: AVAssetReader,
         writer: AVAssetWriter,
         channels: [PumpChannel],
-        partialURL: URL,
         durationSeconds: Double,
         nominalFrameRate: Double,
         progress: @escaping @Sendable (Double) -> Void
@@ -740,7 +790,6 @@ public enum Exporter {
             reader: reader,
             writer: writer,
             channels: channels,
-            partialURL: partialURL,
             durationSeconds: durationSeconds,
             nominalFrameRate: nominalFrameRate,
             progress: progress,
@@ -757,21 +806,28 @@ public enum Exporter {
         }
     }
 
-    private static func finishWriter(_ writer: AVAssetWriter) async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            writer.finishWriting {
-                continuation.resume()
-            }
-        }
-    }
-
     // MARK: - Path & FileType Helpers
 
+    /// Unique temporary path per export: `.<name>.<UUID>.partial.<ext>` in the destination folder.
     static func makePartialURL(for destination: URL) -> URL {
         let dir = destination.deletingLastPathComponent()
         let stem = destination.deletingPathExtension().lastPathComponent
         let ext = destination.pathExtension.isEmpty ? "mov" : destination.pathExtension
-        return dir.appendingPathComponent(".\(stem).partial.\(ext)", isDirectory: false)
+        return dir.appendingPathComponent(".\(stem).\(UUID().uuidString).partial.\(ext)", isDirectory: false)
+    }
+
+    private static func removeCreatedPartialFile(at url: URL) {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
+              !isDirectory.boolValue else {
+            return
+        }
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let fileType = attrs[.type] as? FileAttributeType,
+           fileType == .typeDirectory {
+            return
+        }
+        try? FileManager.default.removeItem(at: url)
     }
 
     private static func resolveOutputFileType(for destination: URL, codec: ExportCodec) throws -> AVFileType {

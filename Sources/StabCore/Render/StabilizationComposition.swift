@@ -13,6 +13,29 @@ public enum StabilizationComposition {
         plan: CorrectionPlan,
         resampling: Resampling
     ) async throws -> AVVideoComposition {
+        let resolvedPrimaries: String
+        let resolvedTransfer: String
+        let resolvedMatrix: String
+
+        if probe.isHDR {
+            guard let transfer = probe.transferFunction, !transfer.isEmpty else {
+                throw StabilizeError.rejected("HDR source has no transfer function tag; cannot preserve HDR")
+            }
+            resolvedPrimaries = probe.colorPrimaries ?? AVVideoColorPrimaries_ITU_R_2020
+            resolvedTransfer = transfer
+            resolvedMatrix = probe.yCbCrMatrix
+                ?? (resolvedPrimaries == AVVideoColorPrimaries_ITU_R_2020
+                    ? AVVideoYCbCrMatrix_ITU_R_2020
+                    : AVVideoYCbCrMatrix_ITU_R_709_2)
+        } else {
+            resolvedPrimaries = probe.colorPrimaries ?? AVVideoColorPrimaries_ITU_R_709_2
+            resolvedTransfer = probe.transferFunction ?? AVVideoTransferFunction_ITU_R_709_2
+            resolvedMatrix = probe.yCbCrMatrix
+                ?? (resolvedPrimaries == AVVideoColorPrimaries_ITU_R_2020
+                    ? AVVideoYCbCrMatrix_ITU_R_2020
+                    : AVVideoYCbCrMatrix_ITU_R_709_2)
+        }
+
         let videoTracks: [AVAssetTrack]
         do {
             videoTracks = try await asset.loadTracks(withMediaType: .video)
@@ -79,15 +102,6 @@ public enum StabilizationComposition {
 
         mutable.sourceTrackIDForFrameTiming = videoTrack.trackID
         mutable.renderSize = displaySize
-
-        let resolvedPrimaries = probe.colorPrimaries
-            ?? (probe.isHDR ? AVVideoColorPrimaries_ITU_R_2020 : AVVideoColorPrimaries_ITU_R_709_2)
-        let resolvedTransfer = probe.transferFunction ?? AVVideoTransferFunction_ITU_R_709_2
-        let resolvedMatrix = probe.yCbCrMatrix
-            ?? (resolvedPrimaries == AVVideoColorPrimaries_ITU_R_2020
-                ? AVVideoYCbCrMatrix_ITU_R_2020
-                : AVVideoYCbCrMatrix_ITU_R_709_2)
-
         mutable.colorPrimaries = resolvedPrimaries
         mutable.colorTransferFunction = resolvedTransfer
         mutable.colorYCbCrMatrix = resolvedMatrix
