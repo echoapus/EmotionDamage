@@ -148,8 +148,9 @@ private func borderless(_ transform: Similarity, aspectRatio: Double) -> Bool {
 
 @Test func requiredCropForVerticalTranslationIsAnalytical() {
     let input = [
-        FrameMotion(time: 0, motion: Similarity(ty: 0.06), residual: 0, cutScore: 0),
-        FrameMotion(time: 1, motion: .identity, residual: 0, cutScore: 0)
+        // Frame 0's motion is ignored (shot start); frame 1 moves 0.06, so Lock corrections are ±0.03.
+        FrameMotion(time: 0, motion: .identity, residual: 0, cutScore: 0),
+        FrameMotion(time: 1, motion: Similarity(ty: 0.06), residual: 0, cutScore: 0)
     ]
     let plan = TrajectoryPlanner.plan(frames: input, cuts: [], frameRate: 30,
                                       aspectRatio: landscape,
@@ -191,8 +192,9 @@ private func borderless(_ transform: Similarity, aspectRatio: Double) -> Bool {
 
 @Test func portraitAndLandscapeNeedDifferentCrop() {
     let input = [
-        FrameMotion(time: 0, motion: Similarity(tx: 0.06), residual: 0, cutScore: 0),
-        FrameMotion(time: 1, motion: .identity, residual: 0, cutScore: 0)
+        // Frame 0's motion is ignored (shot start); frame 1 moves 0.06, so Lock corrections are ±0.03.
+        FrameMotion(time: 0, motion: .identity, residual: 0, cutScore: 0),
+        FrameMotion(time: 1, motion: Similarity(tx: 0.06), residual: 0, cutScore: 0)
     ]
     let landscapePlan = TrajectoryPlanner.plan(frames: input, cuts: [], frameRate: 30,
                                                aspectRatio: landscape,
