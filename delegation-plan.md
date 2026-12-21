@@ -66,11 +66,12 @@ Tests/StabCoreTests/
 0. Claude 寫任務單 tasks/M<N>-<agent>.md：
    範圍、允許修改的資料夾、要用的 Contracts、對應的 RFP 條目、要寫的測試
 1. 建 worktree（各自一個分支）
-   git worktree add ../ED-codex -b m<N>-codex main
-   git worktree add ../ED-agy   -b m<N>-agy   main
+   git worktree add .worktrees/codex -b m<N>-codex main     （在專案資料夾內，已加進 .gitignore）
+   git worktree add .worktrees/agy   -b m<N>-agy   main
 2. 寫碼（並行、背景）
-   cd ../ED-codex && codex runner --kind implement  (gpt-reserve, medium, workspace-write)
-   cd ../ED-agy   && agy runner   --kind agy        ("Gemini Carbon (Medium)", workspace-write)
+   都透過 §6 的沙盒包裝執行，CLAUDE_PLUGIN_DATA=<專案>/.agent-state
+   cd .worktrees/codex && codex runner --kind implement  (gpt-reserve, medium, workspace-write)
+   cd .worktrees/agy   && agy runner   --kind agy        ("Gemini Carbon (Medium)", workspace-write)
 3. Claude：確認只動了允許的資料夾、沒改 Contracts → commit → push 分支 → 等 CI
    CI 紅燈：把錯誤訊息交回原作者修（寫碼模型），最多 3 次；還不行由 Claude 接手或升級模型
 4. CI 綠燈 → 交叉審查（read-only，在對方的 worktree 裡）
@@ -94,12 +95,24 @@ Tests/StabCoreTests/
 
 回報格式：`檔案:行號 | 必修/建議 | RFP 條目 | 問題 | 失敗情境`。不要回報風格問題。
 
-## 6. 安全
+## 6. 安全：所有寫入限制在專案資料夾內（使用者要求；gh 憑證不移動）
 
-- AGY 的 `workspace-write` **沒有檔案系統沙盒**，可以執行任何指令，並以 root 身分執行。
-- 這台機器的 gh token 有 `repo` 和 `workflow` 權限：AGY 理論上可以 push、改 CI，甚至刪除 repo。
-- 做法：AGY 寫碼期間，Claude 先把 `~/.config/gh/hosts.yml` 改名移開，工作結束後再改回來。worktree 也不設 push 用的憑證。
-- Codex 的 `workspace-write` 是真的沙盒，限制在它自己的 worktree 內。
+**問題**：cc-suite 會把 AGY 的 `workspace-write` 轉成 `--dangerously-skip-permissions`，等於沒有檔案系統沙盒，而且以 root 執行。Codex 的沙盒只限制寫入，不限制讀取。cc-suite 的工作紀錄預設寫在專案外（`~/.claude/plugins/data/...`）。
+
+**做法**（還沒實作，也還沒測試）：
+
+| 項目 | 做法 |
+|---|---|
+| worktree | 放在 `.worktrees/codex`、`.worktrees/agy`，都在專案內 |
+| cc-suite 工作紀錄 | 呼叫 runner 時設 `CLAUDE_PLUGIN_DATA=<專案>/.agent-state` |
+| AGY 與 Codex 本身 | 專案內放一個包裝腳本 `.sandbox/bin/agy`（Codex 同理），放在 PATH 最前面。runner 照常呼叫 `agy`，實際上會經過 `bwrap`（本機已有 `/usr/bin/bwrap`）啟動：整個檔案系統唯讀，只有該 agent 自己的 worktree 可寫，`/tmp` 是用完即丟的私有空間 |
+| gh 憑證 | **不移動、不修改**。只在沙盒內用空的掛載蓋住 `~/.config/gh`、`~/.ssh`、`~/.claude`，所以 agent 看不到；沙盒外的檔案完全不變 |
+| Codex 額外設定 | 再加上 Codex 自己的沙盒，並關掉 `/tmp` 寫入（`sandbox_workspace_write.exclude_slash_tmp=true`），網路維持預設關閉 |
+| Claude 自己 | 也只寫專案資料夾，不使用專案外的暫存目錄。push 到 GitHub 是網路動作，照 §8 的授權進行 |
+
+**無法避免的例外，需要你同意**：AGY 和 Codex 的 CLI 本身要寫自己的登入與對話紀錄（`~/.gemini`、`~/.codex`）。如果不允許，它們無法登入，也無法執行。在沙盒內只開放這兩個資料夾可寫，其他一律唯讀。
+
+**如果 `bwrap` 在這台機器上跑不起來**：AGY 只做唯讀審查，所有程式碼改由 Codex 寫，因為 Codex 的寫入有自己的沙盒限制。
 
 ## 7. 驗證層級（誰能證明什麼）
 
@@ -115,6 +128,7 @@ CI 費用：private repo 的 macOS 分鐘以 10 倍計費。workflow 只在功�
 
 ## 8. 需要你決定
 
-1. AGY 寫碼期間，我把 gh 憑證暫時移開，可以嗎？
-2. `m<N>-*` 功能分支允許我直接 push（觸發 CI），只有合併進 `main` 前才問你，可以嗎？
-3. M4 的效能與真實影片驗收由你在 Mac 上跑，可以嗎？RFP 提到測試影片 A1–A13 由需求方提供，請確認到時你手上會有。
+1. 可以讓我在專案內測試沙盒嗎？測試只會在沙盒內列出目錄、在專案內建一個測試檔再刪掉，不會碰專案外的任何東西。
+2. AGY 和 Codex 自己的狀態資料夾（`~/.gemini`、`~/.codex`）可以當成例外，讓它們寫入嗎？
+3. `m<N>-*` 功能分支允許我直接 push（觸發 CI），只有合併進 `main` 前才問你，可以嗎？
+4. M4 的效能與真實影片驗收由你在 Mac 上跑，可以嗎？RFP 提到測試影片 A1–A13 由需求方提供，請確認到時你手上會有。
