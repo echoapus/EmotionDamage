@@ -141,11 +141,10 @@ private func extractCompressedPackets(from sb: CMSampleBuffer) throws -> [Data] 
 
     var packetDescPtr: UnsafePointer<AudioStreamPacketDescription>? = nil
     var packetDescSize: Int = 0
-    // VERIFY: confirm CMSampleBufferGetAudioStreamPacketDescriptionsPtr parameter labels in Swift on macOS 15 SDK.
     let pktStatus = CMSampleBufferGetAudioStreamPacketDescriptionsPtr(
         sb,
         packetDescriptionsPointerOut: &packetDescPtr,
-        packetDescriptionsSizeOut: &packetDescSize
+        sizeOut: &packetDescSize
     )
     if pktStatus == noErr,
        let ptr = packetDescPtr,
