@@ -1,0 +1,540 @@
+import AVFoundation
+import CoreGraphics
+import CoreImage
+import CoreMedia
+import CoreVideo
+import Foundation
+@testable import StabCore
+
+enum SyntheticClip {
+    enum AudioKind {
+        case none
+        case lpcm(channels: Int = 2)
+        case aac(channels: Int = 2)
+    }
+
+    struct Options {
+        /// Stored (encoded) pixel dimensions before `preferredTransform`.
+        var size: CGSize = CGSize(width: 640, height: 360)
+        var fps: Int32 = 30
+        var frameCount: Int = 45
+        /// Motion in normalized DISPLAY coordinates from frame `i - 1` to frame `i` (`i >= 1`).
+        var perFrameMotion: (Int) -> Similarity = { _ in .identity }
+        var preferredTransform: CGAffineTransform = .identity
+        /// Optional single frame index (`>= 1`) where the scene switches cleanly to an unrelated texture.
+        var cutAtFrame: Int? = nil
+        /// Optional set of frame indices (`>= 1`) where the scene switches cleanly to a new unrelated texture.
+        var cutsAtFrames: Set<Int> = []
+        var audio: AudioKind = .none
+    }
+
+    /// Writes a synthetic H.264 `.mov` clip to a fresh unique file inside a fresh temporary directory and returns its URL.
+    @discardableResult
+    static func generate(options: Options = Options()) throws -> URL {
+        let uniqueDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SyntheticClip-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: uniqueDir, withIntermediateDirectories: true)
+        let url = uniqueDir.appendingPathComponent("clip-\(UUID().uuidString).mov")
+
+        let storedWidth = Int(options.size.width.rounded())
+        let storedHeight = Int(options.size.height.rounded())
+        let transformedRect = CGRect(origin: .zero, size: options.size).applying(options.preferredTransform)
+        let displaySize = CGSize(width: abs(transformedRect.width), height: abs(transformedRect.height))
+
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+
+        let videoSettings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: storedWidth,
+            AVVideoHeightKey: storedHeight,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: max(storedWidth * storedHeight * 12, 4_000_000)
+            ]
+        ]
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+        videoInput.expectsMediaDataInRealTime = false
+        videoInput.transform = options.preferredTransform
+        guard writer.canAdd(videoInput) else {
+            throw NSError(domain: "SyntheticClip", code: 1, userInfo: [NSLocalizedDescriptionKey: "Cannot add video input"])
+        }
+        writer.add(videoInput)
+
+        let sourceBufferAttributes: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: storedWidth,
+            kCVPixelBufferHeightKey as String: storedHeight,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+        ]
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: videoInput,
+            sourcePixelBufferAttributes: sourceBufferAttributes
+        )
+
+        let audioState = try makeAudioWriterState(
+            kind: options.audio,
+            writer: writer,
+            durationSeconds: Double(options.frameCount) / Double(max(1, options.fps))
+        )
+
+        guard writer.startWriting() else {
+            throw writer.error ?? NSError(
+                domain: "SyntheticClip",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "AVAssetWriter.startWriting() failed"]
+            )
+        }
+        writer.startSession(atSourceTime: .zero)
+
+        var cutFrames = options.cutsAtFrames
+        if let singleCut = options.cutAtFrame {
+            cutFrames.insert(singleCut)
+        }
+
+        let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+        var scenesBySeed: [Int: CIImage] = [0: makeTexturedScene(seed: 0)]
+        let displayToStored = ciDisplayToStoredTransform(
+            storedSize: options.size,
+            displaySize: displaySize,
+            preferredTransform: options.preferredTransform
+        )
+
+        var cumulative = Similarity.identity
+        var currentSceneSeed = 0
+        var videoIndex = 0
+        var videoDone = options.frameCount <= 0
+        if videoDone {
+            videoInput.markAsFinished()
+        }
+
+        var audioFramesWritten = 0
+        var audioDone = (audioState == nil)
+        let audioChunkFrames = 1024
+
+        let waitDeadline = Date().addingTimeInterval(30.0)
+
+        while !videoDone || !audioDone {
+            try checkWriterHealthy(writer)
+
+            let videoReady = !videoDone && videoInput.isReadyForMoreMediaData
+            let audioReady = !audioDone && (audioState?.input.isReadyForMoreMediaData ?? false)
+
+            if !videoReady && !audioReady {
+                try checkWriterHealthy(writer)
+                if Date() > waitDeadline {
+                    writer.cancelWriting()
+                    throw NSError(
+                        domain: "SyntheticClip",
+                        code: 7,
+                        userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for AVAssetWriter inputs to become ready"]
+                    )
+                }
+                Thread.sleep(forTimeInterval: 0.001)
+                continue
+            }
+
+            let writeVideoNext: Bool
+            if videoReady && audioReady, let audioState {
+                let nextVideoTime = Double(videoIndex) / Double(max(1, options.fps))
+                let nextAudioTime = Double(audioFramesWritten) / audioState.sampleRate
+                writeVideoNext = nextVideoTime <= nextAudioTime
+            } else {
+                writeVideoNext = videoReady
+            }
+
+            if writeVideoNext {
+                if videoIndex > 0 && cutFrames.contains(videoIndex) {
+                    currentSceneSeed += 1
+                    if scenesBySeed[currentSceneSeed] == nil {
+                        scenesBySeed[currentSceneSeed] = makeTexturedScene(seed: currentSceneSeed)
+                    }
+                    cumulative = .identity
+                } else if videoIndex > 0 {
+                    cumulative = options.perFrameMotion(videoIndex).composed(after: cumulative)
+                }
+
+                guard let pool = adaptor.pixelBufferPool else {
+                    try checkWriterHealthy(writer)
+                    throw NSError(
+                        domain: "SyntheticClip",
+                        code: 3,
+                        userInfo: [NSLocalizedDescriptionKey: "Missing AVAssetWriterInputPixelBufferAdaptor pool"]
+                    )
+                }
+                var pixelBufferOut: CVPixelBuffer?
+                let cvStatus = CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixelBufferOut)
+                guard cvStatus == kCVReturnSuccess, let pixelBuffer = pixelBufferOut else {
+                    throw NSError(
+                        domain: "SyntheticClip",
+                        code: Int(cvStatus),
+                        userInfo: [NSLocalizedDescriptionKey: "CVPixelBuffer allocation failed (\(cvStatus))"]
+                    )
+                }
+
+                let baseScene = scenesBySeed[currentSceneSeed] ?? makeTexturedScene(seed: currentSceneSeed)
+                let displayImage = baseScene
+                    .transformed(by: cumulative.ciTransform(size: displaySize))
+                    .cropped(to: CGRect(origin: .zero, size: displaySize))
+                let storedImage = displayImage
+                    .transformed(by: displayToStored)
+                    .cropped(to: CGRect(origin: .zero, size: options.size))
+
+                ciContext.render(storedImage, to: pixelBuffer)
+
+                let pts = CMTime(value: CMTimeValue(videoIndex), timescale: options.fps)
+                guard adaptor.append(pixelBuffer, withPresentationTime: pts) else {
+                    throw writer.error ?? NSError(
+                        domain: "SyntheticClip",
+                        code: 4,
+                        userInfo: [NSLocalizedDescriptionKey: "Failed appending video frame \(videoIndex) (writer status \(writer.status.rawValue))"]
+                    )
+                }
+
+                videoIndex += 1
+                if videoIndex >= options.frameCount {
+                    videoInput.markAsFinished()
+                    videoDone = true
+                }
+            } else if let audioState {
+                let remaining = audioState.totalFrames - audioFramesWritten
+                if remaining <= 0 {
+                    audioState.input.markAsFinished()
+                    audioDone = true
+                } else {
+                    let chunkCount = min(audioChunkFrames, remaining)
+                    let sampleBuffer = try makeSilentAudioSampleBuffer(
+                        formatDesc: audioState.formatDesc,
+                        channels: audioState.channels,
+                        sampleRate: Int32(audioState.sampleRate),
+                        startFrame: audioFramesWritten,
+                        frameCount: chunkCount
+                    )
+                    guard audioState.input.append(sampleBuffer) else {
+                        throw writer.error ?? NSError(
+                            domain: "SyntheticClip",
+                            code: 6,
+                            userInfo: [NSLocalizedDescriptionKey: "Failed appending silent audio at frame \(audioFramesWritten) (writer status \(writer.status.rawValue))"]
+                        )
+                    }
+                    audioFramesWritten += chunkCount
+                    if audioFramesWritten >= audioState.totalFrames {
+                        audioState.input.markAsFinished()
+                        audioDone = true
+                    }
+                }
+            }
+        }
+
+        try checkWriterHealthy(writer)
+        if let finishError = try finishWritingSync(writer) {
+            throw finishError
+        }
+        return url
+    }
+
+    // MARK: - Helpers
+
+    private struct AudioWriterState {
+        let input: AVAssetWriterInput
+        let formatDesc: CMAudioFormatDescription
+        let channels: UInt32
+        let sampleRate: Float64
+        let totalFrames: Int
+    }
+
+    private static func checkWriterHealthy(_ writer: AVAssetWriter) throws {
+        switch writer.status {
+        case .writing:
+            return
+        case .failed:
+            throw writer.error ?? NSError(
+                domain: "SyntheticClip",
+                code: 8,
+                userInfo: [NSLocalizedDescriptionKey: "AVAssetWriter entered .failed state"]
+            )
+        case .cancelled:
+            throw writer.error ?? NSError(
+                domain: "SyntheticClip",
+                code: 9,
+                userInfo: [NSLocalizedDescriptionKey: "AVAssetWriter was cancelled"]
+            )
+        default:
+            throw writer.error ?? NSError(
+                domain: "SyntheticClip",
+                code: 10,
+                userInfo: [NSLocalizedDescriptionKey: "Unexpected AVAssetWriter status \(writer.status.rawValue)"]
+            )
+        }
+    }
+
+    /// Builds a rich multi-scale infinite texture distinct for every `seed` (`0, 1, 2, ...`).
+    private static func makeTexturedScene(seed: Int) -> CIImage {
+        let palettes: [(CIColor, CIColor, CIColor, CIColor)] = [
+            (
+                CIColor(red: 0.86, green: 0.86, blue: 0.86),
+                CIColor(red: 0.14, green: 0.14, blue: 0.14),
+                CIColor(red: 0.72, green: 0.40, blue: 0.20, alpha: 0.45),
+                CIColor(red: 0.20, green: 0.50, blue: 0.82, alpha: 0.45)
+            ),
+            (
+                CIColor(red: 0.20, green: 0.78, blue: 0.34),
+                CIColor(red: 0.86, green: 0.18, blue: 0.56),
+                CIColor(red: 0.92, green: 0.88, blue: 0.18, alpha: 0.50),
+                CIColor(red: 0.12, green: 0.22, blue: 0.65, alpha: 0.50)
+            ),
+            (
+                CIColor(red: 0.12, green: 0.34, blue: 0.90),
+                CIColor(red: 0.95, green: 0.68, blue: 0.12),
+                CIColor(red: 0.15, green: 0.85, blue: 0.82, alpha: 0.48),
+                CIColor(red: 0.78, green: 0.14, blue: 0.18, alpha: 0.48)
+            ),
+            (
+                CIColor(red: 0.68, green: 0.22, blue: 0.88),
+                CIColor(red: 0.22, green: 0.85, blue: 0.74),
+                CIColor(red: 0.95, green: 0.42, blue: 0.25, alpha: 0.46),
+                CIColor(red: 0.18, green: 0.18, blue: 0.24, alpha: 0.46)
+            )
+        ]
+
+        let idx = ((seed % palettes.count) + palettes.count) % palettes.count
+        let (primaryA, primaryB, accentA, accentB) = palettes[idx]
+
+        let largeWidths: [Double] = [48.0, 84.0, 30.0, 108.0]
+        let fineWidths: [Double] = [19.0, 13.0, 25.0, 11.0]
+        let angles: [CGFloat] = [0.37, -0.81, 1.18, -0.44]
+        let blurRadii: [Double] = [3.5, 6.5, 1.8, 9.0]
+
+        let s = CGFloat(seed)
+        let checkerLarge = CIFilter(
+            name: "CICheckerboardGenerator",
+            parameters: [
+                "inputCenter": CIVector(x: 17.0 + s * 61.0, y: 29.0 - s * 47.0),
+                "inputColor0": primaryA,
+                "inputColor1": primaryB,
+                "inputWidth": largeWidths[idx],
+                "inputSharpness": 0.85
+            ]
+        )!.outputImage!.transformed(by: CGAffineTransform(rotationAngle: CGFloat(idx) * 0.29))
+
+        let checkerFine = CIFilter(
+            name: "CICheckerboardGenerator",
+            parameters: [
+                "inputCenter": CIVector(x: -11.0 + s * 37.0, y: 7.0 + s * 53.0),
+                "inputColor0": accentA,
+                "inputColor1": accentB,
+                "inputWidth": fineWidths[idx],
+                "inputSharpness": 0.8
+            ]
+        )!.outputImage!.transformed(by: CGAffineTransform(rotationAngle: angles[idx] + s * 0.13))
+
+        var composed = checkerFine.composited(over: checkerLarge)
+
+        if let random = CIFilter(name: "CIRandomGenerator")?.outputImage {
+            let shifted = random.transformed(by: CGAffineTransform(
+                translationX: s * 512.0,
+                y: s * 377.0
+            ))
+            let blurred = shifted.applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: blurRadii[idx]])
+            let translucent = blurred.applyingFilter("CIColorMatrix", parameters: [
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0.55)
+            ])
+            composed = translucent.composited(over: composed)
+        }
+        return composed
+    }
+
+    /// Maps Core Image display space (bottom-left origin, `0..<displaySize`) back to stored pixel space (`0..<storedSize`).
+    private static func ciDisplayToStoredTransform(
+        storedSize: CGSize,
+        displaySize: CGSize,
+        preferredTransform: CGAffineTransform
+    ) -> CGAffineTransform {
+        // Convert CI stored (y-up) -> QuickTime stored (y-down) -> preferredTransform -> normalize origin -> CI display (y-up).
+        let storedToTopLeft = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: storedSize.height)
+        let box = CGRect(origin: .zero, size: storedSize).applying(preferredTransform)
+        let normalizeOrigin = CGAffineTransform(translationX: -box.minX, y: -box.minY)
+        let topLeftToDisplayCI = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: displaySize.height)
+
+        let storedCIToDisplayCI = storedToTopLeft
+            .concatenating(preferredTransform)
+            .concatenating(normalizeOrigin)
+            .concatenating(topLeftToDisplayCI)
+        return storedCIToDisplayCI.inverted()
+    }
+
+    private static func makeAudioWriterState(
+        kind: AudioKind,
+        writer: AVAssetWriter,
+        durationSeconds: Double
+    ) throws -> AudioWriterState? {
+        let sampleRate: Float64 = 48_000.0
+        let channelsInt: Int
+        let settings: [String: Any]
+        switch kind {
+        case .none:
+            return nil
+        case .lpcm(let ch):
+            channelsInt = ch
+            settings = [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: sampleRate,
+                AVNumberOfChannelsKey: ch,
+                AVLinearPCMBitDepthKey: 16,
+                AVLinearPCMIsFloatKey: false,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsNonInterleaved: false
+            ]
+        case .aac(let ch):
+            channelsInt = ch
+            settings = [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: sampleRate,
+                AVNumberOfChannelsKey: ch,
+                AVEncoderBitRateKey: 128_000
+            ]
+        }
+
+        let input = AVAssetWriterInput(mediaType: .audio, outputSettings: settings)
+        input.expectsMediaDataInRealTime = false
+        guard writer.canAdd(input) else {
+            throw NSError(domain: "SyntheticClip", code: 5, userInfo: [NSLocalizedDescriptionKey: "Cannot add audio input"])
+        }
+        writer.add(input)
+
+        let channels = UInt32(max(1, channelsInt))
+        let bytesPerFrame = Int(channels) * 2
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: sampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
+            mBytesPerPacket: UInt32(bytesPerFrame),
+            mFramesPerPacket: 1,
+            mBytesPerFrame: UInt32(bytesPerFrame),
+            mChannelsPerFrame: channels,
+            mBitsPerChannel: 16,
+            mReserved: 0
+        )
+
+        var formatDesc: CMAudioFormatDescription?
+        let fmtStatus = CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            asbd: &asbd,
+            layoutSize: 0,
+            layout: nil,
+            magicCookieSize: 0,
+            magicCookie: nil,
+            extensions: nil,
+            formatDescriptionOut: &formatDesc
+        )
+        guard fmtStatus == noErr, let formatDesc else {
+            throw NSError(
+                domain: "SyntheticClip",
+                code: Int(fmtStatus),
+                userInfo: [NSLocalizedDescriptionKey: "CMAudioFormatDescriptionCreate failed (\(fmtStatus))"]
+            )
+        }
+
+        let totalFrames = max(1, Int((durationSeconds * sampleRate).rounded()))
+        return AudioWriterState(
+            input: input,
+            formatDesc: formatDesc,
+            channels: channels,
+            sampleRate: sampleRate,
+            totalFrames: totalFrames
+        )
+    }
+
+    private static func makeSilentAudioSampleBuffer(
+        formatDesc: CMAudioFormatDescription,
+        channels: UInt32,
+        sampleRate: Int32,
+        startFrame: Int,
+        frameCount: Int
+    ) throws -> CMSampleBuffer {
+        let bytesPerFrame = Int(channels) * 2
+        let totalBytes = frameCount * bytesPerFrame
+
+        var blockBuffer: CMBlockBuffer?
+        let blkStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: totalBytes,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: totalBytes,
+            flags: kCMBlockBufferAssureMemoryNowFlag,
+            blockBufferOut: &blockBuffer
+        )
+        guard blkStatus == kCMBlockBufferNoErr, let blockBuffer else {
+            throw NSError(
+                domain: "SyntheticClip",
+                code: Int(blkStatus),
+                userInfo: [NSLocalizedDescriptionKey: "CMBlockBufferCreateWithMemoryBlock failed (\(blkStatus))"]
+            )
+        }
+
+        // Zero-initialize all contiguous regions of the block buffer and verify every CMBlockBufferGetDataPointer call.
+        var offset = 0
+        while offset < totalBytes {
+            var dataPtr: UnsafeMutablePointer<CChar>? = nil
+            var lengthAtOffset = 0
+            var totalLengthOut = 0
+            let ptrStatus = CMBlockBufferGetDataPointer(
+                blockBuffer,
+                atOffset: offset,
+                lengthAtOffsetOut: &lengthAtOffset,
+                totalLengthOut: &totalLengthOut,
+                dataPointerOut: &dataPtr
+            )
+            guard ptrStatus == kCMBlockBufferNoErr, let dataPtr, lengthAtOffset > 0 else {
+                throw NSError(
+                    domain: "SyntheticClip",
+                    code: Int(ptrStatus),
+                    userInfo: [NSLocalizedDescriptionKey: "CMBlockBufferGetDataPointer failed at offset \(offset) (status \(ptrStatus))"]
+                )
+            }
+            let bytesToZero = min(lengthAtOffset, totalBytes - offset)
+            memset(dataPtr, 0, bytesToZero)
+            offset += bytesToZero
+        }
+
+        let pts = CMTime(value: CMTimeValue(startFrame), timescale: sampleRate)
+        var sampleBuffer: CMSampleBuffer?
+        let smpStatus = CMAudioSampleBufferCreateWithPacketDescriptions(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: blockBuffer,
+            dataReady: true,
+            makeDataReadyCallback: nil,
+            refcon: nil,
+            formatDescription: formatDesc,
+            sampleCount: CMItemCount(frameCount),
+            presentationTimeStamp: pts,
+            packetDescriptions: nil,
+            sampleBufferOut: &sampleBuffer
+        ) // VERIFY: confirm CMAudioSampleBufferCreateWithPacketDescriptions parameter labels in Swift on macOS 15 SDK.
+        guard smpStatus == noErr, let sampleBuffer else {
+            throw NSError(
+                domain: "SyntheticClip",
+                code: Int(smpStatus),
+                userInfo: [NSLocalizedDescriptionKey: "CMAudioSampleBufferCreateWithPacketDescriptions failed (\(smpStatus))"]
+            )
+        }
+        return sampleBuffer
+    }
+
+    private static func finishWritingSync(_ writer: AVAssetWriter) throws -> Error? {
+        let semaphore = DispatchSemaphore(value: 0)
+        writer.finishWriting {
+            semaphore.signal()
+        }
+        semaphore.wait()
+        if writer.status == .completed {
+            return nil
+        }
+        return writer.error ?? NSError(
+            domain: "SyntheticClip",
+            code: 11,
+            userInfo: [NSLocalizedDescriptionKey: "AVAssetWriter finishWriting ended with status \(writer.status.rawValue)"]
+        )
+    }
+}
