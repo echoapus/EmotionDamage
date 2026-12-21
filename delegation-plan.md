@@ -81,4 +81,4 @@
 
 - git：已 `git init`，`main` 為主分支，Codex/AGY 各用 `m<N>-codex` / `m<N>-agy` 分支。
 - 寫碼 sandbox：`workspace-write`；審查一律 `read-only`。
-- 尚缺：GitHub repo URL（由使用者建立；每次 push 前先詢問）。
+- GitHub：https://github.com/echoapus/EmotionDamage（private）。之後每次 push 前先詢問。
