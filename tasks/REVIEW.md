@@ -17,8 +17,9 @@ Check, in this order:
    and the doc comments in `Contracts/Models.swift`), units (seconds vs frames), edge cases
    (empty input, one frame, first/last frame, cut boundaries).
 4. Error handling that could lose data or leave a half-written file (RFP #8, #42, #44, N4).
-5. Apple API behaviour CI cannot catch (defaults, threading, color handling, timing). If you are
-   not sure how an API behaves, say "needs confirmation" instead of passing it.
+5. Apple API behaviour CI cannot catch (defaults, threading, color handling, timing). Check API use
+   against `docs/apple-api-notes.md` (verified facts from Apple's docs). If you are not sure how an
+   API behaves and the notes do not cover it, say "needs confirmation" instead of passing it.
 6. Native-first: flag any custom code where a macOS framework already provides the feature
    (`plan.md` §2) as must-fix.
 7. Tests that pass without actually proving the requirement (weak or tautological assertions).
