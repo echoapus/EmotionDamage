@@ -66,7 +66,8 @@ public enum TrajectoryPlanner {
     private static func smooth(_ values: [Similarity], sigma: Double) -> [Similarity] {
         let radius = Int(ceil(3 * sigma))
         let kernel = (-radius...radius).map { exp(-0.5 * pow(Double($0) / sigma, 2)) }
-        let normalized = kernel.map { $0 / kernel.reduce(0, +) }
+        let kernelSum = kernel.reduce(0, +)
+        let normalized = kernel.map { $0 / kernelSum }
 
         func filter(_ value: (Similarity) -> Double) -> [Double] {
             let padded = (0..<(values.count + 2 * radius)).map { index in

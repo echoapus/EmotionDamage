@@ -8,12 +8,16 @@ private func temporaryDirectory() throws -> URL {
     return url
 }
 
-private let fingerprint = Fingerprint(fileSize: 42, modificationTime: 123,
-                                      headHash: "head", tailHash: "tail")
+private func fingerprint() -> Fingerprint {
+    Fingerprint(fileSize: 42, modificationTime: 123,
+                headHash: UUID().uuidString, tailHash: "tail")
+}
 
 @Test func sidecarRoundTripAndEffectiveCuts() throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
+    let fingerprint = fingerprint()
+    defer { try? FileManager.default.removeItem(at: SidecarStore.fallbackURL(for: fingerprint)) }
     let analysis = AnalysisResult(frames: [FrameMotion(time: 0, motion: .identity,
                                                        residual: 0, cutScore: 0)],
                                   detectedCuts: [4, 8], analysisWidth: 960, analysisHeight: 540)
@@ -23,15 +27,26 @@ private let fingerprint = Fingerprint(fileSize: 42, modificationTime: 123,
     let written = try SidecarStore.save(sidecar, for: video)
 
     #expect(written == SidecarStore.sidecarURL(for: video))
+    #expect(written.lastPathComponent == "clip.mov.stabilize.json")
+    #expect(SidecarStore.sidecarURL(for: directory.appendingPathComponent("clip.mp4")) != written)
     #expect(SidecarStore.load(for: video, expecting: fingerprint) == sidecar)
-    #expect(SidecarStore.load(for: video, expecting: Fingerprint(fileSize: 1, modificationTime: 123,
-                                                                  headHash: "head", tailHash: "tail")) == nil)
+    var mismatched = fingerprint
+    mismatched.fileSize = 1
+    #expect(SidecarStore.load(for: video, expecting: mismatched) == nil)
     #expect(SidecarStore.load(for: video, expecting: fingerprint)?.effectiveCuts == [4, 12])
+
+    let changed = Sidecar(fingerprint: fingerprint, analysis: analysis, nominalFrameRate: 30,
+                          cutsAdded: [13], cutsRemoved: [4])
+    _ = try SidecarStore.save(changed, for: video)
+    #expect(SidecarStore.load(for: video, expecting: fingerprint) == changed)
+    #expect(SidecarStore.load(for: video, expecting: fingerprint)?.effectiveCuts == [8, 13])
 }
 
 @Test func invalidSidecarsAreIgnored() throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
+    let fingerprint = fingerprint()
+    defer { try? FileManager.default.removeItem(at: SidecarStore.fallbackURL(for: fingerprint)) }
     let video = directory.appendingPathComponent("clip.mov")
     let url = SidecarStore.sidecarURL(for: video)
 
@@ -44,4 +59,28 @@ private let fingerprint = Fingerprint(fileSize: 42, modificationTime: 123,
     let data = try JSONEncoder().encode(invalid)
     try data.write(to: url, options: .atomic)
     #expect(SidecarStore.load(for: video, expecting: fingerprint) == nil)
+}
+
+@Test func loadPrefersTheNewerValidSidecar() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let fingerprint = fingerprint()
+    let fallback = SidecarStore.fallbackURL(for: fingerprint)
+    defer { try? FileManager.default.removeItem(at: fallback) }
+    try FileManager.default.createDirectory(at: fallback.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+    let analysis = AnalysisResult(frames: [], detectedCuts: [], analysisWidth: 1, analysisHeight: 1)
+    let adjacentSidecar = Sidecar(fingerprint: fingerprint, analysis: analysis, nominalFrameRate: 30,
+                                  cutsAdded: [1])
+    let fallbackSidecar = Sidecar(fingerprint: fingerprint, analysis: analysis, nominalFrameRate: 30,
+                                  cutsAdded: [2])
+    let video = directory.appendingPathComponent("clip.mov")
+    try JSONEncoder().encode(adjacentSidecar).write(to: SidecarStore.sidecarURL(for: video))
+    try JSONEncoder().encode(fallbackSidecar).write(to: fallback, options: .atomic)
+    try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 100)],
+                                          ofItemAtPath: SidecarStore.sidecarURL(for: video).path)
+    try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 200)],
+                                          ofItemAtPath: fallback.path)
+
+    #expect(SidecarStore.load(for: video, expecting: fingerprint) == fallbackSidecar)
 }

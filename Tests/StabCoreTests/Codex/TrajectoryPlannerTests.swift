@@ -55,9 +55,12 @@ private func detrendedAmplitude(_ values: [Double]) -> Double {
     let interior = 60..<240
     let txSteps = interior.dropLast().map { corrected[$0 + 1].tx - corrected[$0].tx }
     #expect(txSteps.reduce(0, +) / Double(txSteps.count) > 0.0019)
+    #expect(txSteps.reduce(0, +) / Double(txSteps.count) < 0.0021)
+    let txAmplitude = detrendedAmplitude(interior.map { corrected[$0].tx })
     let tyAmplitude = detrendedAmplitude(interior.map { corrected[$0].ty })
     let rotationAmplitude = detrendedAmplitude(interior.map { corrected[$0].rotation })
     let scaleAmplitude = detrendedAmplitude(interior.map { corrected[$0].logScale })
+    #expect(txAmplitude < 0.002)
     #expect(tyAmplitude < 0.002)
     #expect(rotationAmplitude < 0.004)
     #expect(scaleAmplitude < 0.006)
@@ -65,14 +68,25 @@ private func detrendedAmplitude(_ values: [Double]) -> Double {
 
 @Test func lockMakesEachShotConstant() {
     let input = frames(count: 80)
-    let plan = TrajectoryPlanner.plan(frames: input, cuts: [], frameRate: frameRate,
+    let cuts = [40]
+    let plan = TrajectoryPlanner.plan(frames: input, cuts: cuts, frameRate: frameRate,
                                       settings: StabilizationSettings(mode: .lock, cropPercent: 0))
-    let corrected = path(plan, input)
-    for value in corrected.dropFirst() {
-        #expect(abs(value.tx - corrected[0].tx) < 1e-10)
-        #expect(abs(value.ty - corrected[0].ty) < 1e-10)
-        #expect(abs(value.rotation - corrected[0].rotation) < 1e-10)
-        #expect(abs(value.logScale - corrected[0].logScale) < 1e-10)
+    let corrected = path(plan, input, cuts)
+    for (start, end) in zip([0] + cuts, cuts + [input.count]) {
+        var raw = [Similarity](repeating: .identity, count: end - start)
+        for i in 1..<raw.count {
+            raw[i] = input[start + i].motion.composed(after: raw[i - 1])
+        }
+        let mean = Similarity(tx: raw.reduce(0) { $0 + $1.tx } / Double(raw.count),
+                              ty: raw.reduce(0) { $0 + $1.ty } / Double(raw.count),
+                              rotation: raw.reduce(0) { $0 + $1.rotation } / Double(raw.count),
+                              logScale: raw.reduce(0) { $0 + $1.logScale } / Double(raw.count))
+        for i in start..<end {
+            #expect(abs(corrected[i].tx - mean.tx) < 1e-10)
+            #expect(abs(corrected[i].ty - mean.ty) < 1e-10)
+            #expect(abs(corrected[i].rotation - mean.rotation) < 1e-10)
+            #expect(abs(corrected[i].logScale - mean.logScale) < 1e-10)
+        }
     }
 }
 
@@ -83,6 +97,16 @@ private func detrendedAmplitude(_ values: [Double]) -> Double {
     let first = TrajectoryPlanner.plan(frames: original, cuts: [50], frameRate: frameRate, settings: settings)
     let second = TrajectoryPlanner.plan(frames: changed, cuts: [50], frameRate: frameRate, settings: settings)
     for i in 0..<50 { #expect(first.transforms[i] == second.transforms[i]) }
+
+    var changedBefore = original
+    changedBefore[0].motion = Similarity(tx: 10)
+    let third = TrajectoryPlanner.plan(frames: changedBefore, cuts: [50], frameRate: frameRate, settings: settings)
+    for i in 50..<100 { #expect(first.transforms[i] == third.transforms[i]) }
+
+    var changedAtCut = original
+    changedAtCut[50].motion = Similarity(tx: 10)
+    let fourth = TrajectoryPlanner.plan(frames: changedAtCut, cuts: [50], frameRate: frameRate, settings: settings)
+    for i in 50..<100 { #expect(first.transforms[i] == fourth.transforms[i]) }
 }
 
 @Test func emptySingleAndCropCases() {
@@ -96,6 +120,10 @@ private func detrendedAmplitude(_ values: [Double]) -> Double {
     let crop = TrajectoryPlanner.plan(frames: input, cuts: [], frameRate: 30,
                                       settings: StabilizationSettings(smoothingSeconds: 1, cropPercent: 10))
     for i in input.indices {
-        #expect(abs(crop.transforms[i].logScale - noCrop.transforms[i].logScale - log(1 / 0.9)) < 1e-12)
+        let zoom = Similarity(logScale: log(1 / 0.9)).composed(after: noCrop.transforms[i])
+        #expect(abs(crop.transforms[i].tx - zoom.tx) < 1e-12)
+        #expect(abs(crop.transforms[i].ty - zoom.ty) < 1e-12)
+        #expect(abs(crop.transforms[i].rotation - zoom.rotation) < 1e-12)
+        #expect(abs(crop.transforms[i].logScale - zoom.logScale) < 1e-12)
     }
 }

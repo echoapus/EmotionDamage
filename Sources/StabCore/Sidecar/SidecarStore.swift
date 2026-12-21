@@ -1,9 +1,10 @@
 import Foundation
+import Darwin
 
 public enum SidecarStore {
     public static func sidecarURL(for video: URL) -> URL {
         video.deletingLastPathComponent()
-            .appendingPathComponent(video.deletingPathExtension().lastPathComponent + ".stabilize.json")
+            .appendingPathComponent(video.lastPathComponent + ".stabilize.json")
     }
 
     public static func fallbackURL(for fingerprint: Fingerprint) -> URL {
@@ -13,14 +14,20 @@ public enum SidecarStore {
     }
 
     public static func load(for video: URL, expecting expected: Fingerprint) -> Sidecar? {
-        for url in [sidecarURL(for: video), fallbackURL(for: expected)] {
+        let candidates = [sidecarURL(for: video), fallbackURL(for: expected)].compactMap { url -> (Sidecar, Date?)? in
             guard let data = try? Data(contentsOf: url),
                   let sidecar = try? JSONDecoder().decode(Sidecar.self, from: data),
                   sidecar.formatVersion == Sidecar.currentFormatVersion,
-                  sidecar.fingerprint == expected else { continue }
-            return sidecar
+                  sidecar.fingerprint == expected else {
+                return nil
+            }
+            return (sidecar, (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date)
         }
-        return nil
+        guard let first = candidates.first else { return nil }
+        guard candidates.count > 1, let firstDate = first.1, let secondDate = candidates[1].1 else {
+            return first.0
+        }
+        return firstDate >= secondDate ? first.0 : candidates[1].0
     }
 
     @discardableResult
@@ -31,6 +38,7 @@ public enum SidecarStore {
             try data.write(to: adjacent, options: .atomic)
             return adjacent
         } catch {
+            guard isLocationNotWritable(error) else { throw error }
             let fallback = fallbackURL(for: sidecar.fingerprint)
             try FileManager.default.createDirectory(at: fallback.deletingLastPathComponent(),
                                                      withIntermediateDirectories: true)
@@ -43,5 +51,14 @@ public enum SidecarStore {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         return encoder
+    }
+
+    private static func isLocationNotWritable(_ error: Error) -> Bool {
+        let error = error as NSError
+        if error.domain == NSCocoaErrorDomain {
+            return error.code == CocoaError.Code.fileWriteNoPermission.rawValue ||
+                error.code == CocoaError.Code.fileWriteVolumeReadOnly.rawValue
+        }
+        return error.domain == NSPOSIXErrorDomain && [EACCES, EPERM, EROFS].contains(error.code)
     }
 }
