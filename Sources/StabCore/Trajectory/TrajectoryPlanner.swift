@@ -1,4 +1,3 @@
-import Accelerate
 import Foundation
 
 public enum TrajectoryPlanner {
@@ -28,8 +27,9 @@ public enum TrajectoryPlanner {
             } else {
                 let seconds = min(max(settings.smoothingSeconds, StabilizationSettings.smoothingRange.lowerBound),
                                   StabilizationSettings.smoothingRange.upperBound)
-                let sigma = max(0.5, seconds / 2 * frameRate)
-                smoothed = smooth(raw, sigma: sigma)
+                // ×4 is tuned on handheld clips: the default 1 s holds still through sways of up to 4 s.
+                smoothed = L1Path.solve(raw, crop: crop / 100, aspectRatio: aspectRatio,
+                                        frameRate: frameRate, holdSeconds: 4 * seconds)
             }
 
             for i in shot.indices {
@@ -115,36 +115,5 @@ public enum TrajectoryPlanner {
                           ty: values.reduce(0) { $0 + $1.ty } / count,
                           rotation: values.reduce(0) { $0 + $1.rotation } / count,
                           logScale: values.reduce(0) { $0 + $1.logScale } / count)
-    }
-
-    private static func smooth(_ values: [Similarity], sigma: Double) -> [Similarity] {
-        let radius = Int(ceil(3 * sigma))
-        let kernel = (-radius...radius).map { exp(-0.5 * pow(Double($0) / sigma, 2)) }
-        let kernelSum = kernel.reduce(0, +)
-        let normalized = kernel.map { $0 / kernelSum }
-
-        func filter(_ value: (Similarity) -> Double) -> [Double] {
-            let padded = (0..<(values.count + 2 * radius)).map { index in
-                value(values[reflect(index - radius, count: values.count)])
-            }
-            var output = [Double](repeating: 0, count: values.count)
-            vDSP.convolve(padded, withKernel: normalized, result: &output)
-            return output
-        }
-
-        let tx = filter { $0.tx }, ty = filter { $0.ty }
-        let rotation = filter { $0.rotation }, scale = filter { $0.logScale }
-        return values.indices.map {
-            Similarity(tx: tx[$0], ty: ty[$0], rotation: rotation[$0], logScale: scale[$0])
-        }
-    }
-
-    private static func reflect(_ index: Int, count: Int) -> Int {
-        guard count > 1 else { return 0 }
-        var index = index
-        while index < 0 || index >= count {
-            index = index < 0 ? -index : 2 * count - 2 - index
-        }
-        return index
     }
 }

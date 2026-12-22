@@ -14,7 +14,7 @@ public enum AnalysisReport {
         ]
         lines.append(contentsOf: groupedFailures(failures))
         lines.append("Effective cuts: \(format(sidecar.effectiveCuts)) (manual additions: \(format(sidecar.cutsAdded)); manual removals: \(format(sidecar.cutsRemoved)))")
-        lines.append(String(format: "Required crop: %.2f%%", plan.requiredCropPercent))
+        lines.append(String(format: "%@: %.2f%%", settings.mode == .lock ? "Required crop" : "Crop used", plan.requiredCropPercent))
         lines.append(String(format: "Chosen crop: %.2f%%", clamped(settings.cropPercent)))
         lines.append(String(format: "Effective resolution kept: %.2f%%", 100 - clamped(settings.cropPercent)))
         lines.append("Clamped frames: \(format(plan.clampedFrames))")

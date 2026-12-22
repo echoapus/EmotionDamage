@@ -60,12 +60,12 @@ private func borderless(_ transform: Similarity, aspectRatio: Double) -> Bool {
 }
 
 @Test func smoothPreservesPanAndRemovesTranslationRotationAndScaleJitter() {
-    let input = frames(count: 300)
+    let input = frames(count: 450)
     let plan = TrajectoryPlanner.plan(frames: input, cuts: [], frameRate: frameRate,
                                       aspectRatio: landscape,
                                       settings: StabilizationSettings(smoothingSeconds: 1, cropPercent: 20))
     let corrected = path(plan, input)
-    let interior = 60..<240
+    let interior = 150..<300 // the path eases into and out of a pan at the ends of a shot
     let txSteps = interior.dropLast().map { corrected[$0 + 1].tx - corrected[$0].tx }
     #expect(txSteps.reduce(0, +) / Double(txSteps.count) > 0.002375)
     #expect(txSteps.reduce(0, +) / Double(txSteps.count) < 0.002625)
@@ -133,10 +133,10 @@ private func borderless(_ transform: Similarity, aspectRatio: Double) -> Bool {
     let input = frames(count: 3)
     let lowCrop = TrajectoryPlanner.plan(frames: input, cuts: [], frameRate: 30,
                                          aspectRatio: landscape,
-                                         settings: StabilizationSettings(smoothingSeconds: 1, cropPercent: 5))
+                                         settings: StabilizationSettings(mode: .lock, cropPercent: 5))
     let crop = TrajectoryPlanner.plan(frames: input, cuts: [], frameRate: 30,
                                       aspectRatio: landscape,
-                                      settings: StabilizationSettings(smoothingSeconds: 1, cropPercent: 10))
+                                      settings: StabilizationSettings(mode: .lock, cropPercent: 10))
     // Both crops are above the required crop, so only the zoom differs: 10% vs 5% is a ratio of 0.95/0.9.
     #expect(lowCrop.clampedFrames.isEmpty && crop.clampedFrames.isEmpty)
     for i in input.indices {
@@ -205,4 +205,30 @@ private func borderless(_ transform: Similarity, aspectRatio: Double) -> Bool {
                                               aspectRatio: 9.0 / 16.0,
                                               settings: StabilizationSettings(mode: .lock))
     #expect(portraitPlan.requiredCropPercent > landscapePlan.requiredCropPercent)
+}
+
+@Test func smoothStaysInsideATightCropWithoutClampingOrJumps() {
+    // A 4 s sway of ±0.06 does not fit in a 5% crop (±0.044): the path must follow part of it, gently.
+    func sway(_ i: Int) -> Double { 0.06 * sin(2 * .pi * Double(i) / (4 * frameRate)) }
+    let input = (0..<360).map {
+        FrameMotion(time: Double($0) / frameRate, motion: Similarity(tx: $0 == 0 ? 0 : sway($0) - sway($0 - 1)),
+                    residual: 0, cutScore: 0)
+    }
+    func plan(_ seconds: Double, crop: Double) -> CorrectionPlan {
+        TrajectoryPlanner.plan(frames: input, cuts: [], frameRate: frameRate, aspectRatio: landscape,
+                               settings: StabilizationSettings(smoothingSeconds: seconds, cropPercent: crop))
+    }
+    func travel(_ plan: CorrectionPlan) -> Double {
+        let x = path(plan, input).map(\.tx)
+        return zip(x, x.dropFirst()).reduce(0) { $0 + abs($1.1 - $1.0) }
+    }
+    let tight = plan(3, crop: 5)
+    #expect(tight.clampedFrames.isEmpty)
+    for transform in tight.transforms { #expect(borderless(transform, aspectRatio: landscape)) }
+    let x = path(tight, input).map(\.tx)
+    for i in 2..<x.count { #expect(abs(x[i] - 2 * x[i - 1] + x[i - 2]) < 0.001) }
+
+    #expect(travel(plan(3, crop: 15)) < 0.01)  // enough crop and smoothing: completely still
+    #expect(travel(plan(0.1, crop: 15)) > 0.5) // little smoothing: the sway (0.72 in all) is followed
+    #expect(plan(3, crop: 0).transforms.allSatisfy { $0 == .identity })
 }

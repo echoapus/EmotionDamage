@@ -134,7 +134,8 @@ public struct AnalysisResult: Sendable, Equatable {
 }
 
 public struct Sidecar: Codable, Sendable, Equatable {
-    public static let currentFormatVersion = 1
+    /// 2: motion comes from PointTracker; version 1 motion was unreliable and must be re-analysed.
+    public static let currentFormatVersion = 2
 
     public var formatVersion: Int
     public var fingerprint: Fingerprint
@@ -200,7 +201,8 @@ public struct CorrectionPlan: Sendable, Equatable {
     /// to its position in the OUTPUT frame. Already includes the crop zoom, so the renderer
     /// only applies it: `output = source.transformed(by: t.ciTransform(size: displaySize))`.
     public var transforms: [Similarity]
-    /// Smallest crop (percent) that keeps every frame free of exposed borders (#17).
+    /// Smallest crop (percent) that keeps every frame free of exposed borders (#17). Smooth mode plans
+    /// its path inside the chosen crop, so there this is the part of the crop the path uses.
     public var requiredCropPercent: Double
     /// Frames whose correction was reduced to stay inside the chosen crop (#17).
     public var clampedFrames: [Int]

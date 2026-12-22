@@ -6,7 +6,6 @@ import CoreVideo
 import Foundation
 import ImageIO
 import Vision
-import simd
 
 public enum Analyzer {
     /// Maximum photometric residual (0...1) accepted as a valid frame registration.
@@ -108,9 +107,7 @@ public enum Analyzer {
             .outputColorSpace: NSNull()
         ])
 
-        var sequenceHandler = VNSequenceRequestHandler()
         var gapBeforeNextFrame = false
-        var trackRequest = VNTrackHomographicImageRegistrationRequest() // VERIFY: confirm VNTrackHomographicImageRegistrationRequest() availability and behavior with VNSequenceRequestHandler on macOS 15.
 
         var frames: [FrameMotion] = []
         var detectedCuts: [Int] = []
@@ -118,6 +115,7 @@ public enum Analyzer {
         recentCutScores.reserveCapacity(medianWindowSize)
 
         var previousDisplayImage: CIImage? = nil
+        var previousPyramid: [PointTracker.Level]? = nil
         var previousFeaturePrint: VNFeaturePrintObservation? = nil
         var lastValidMotion: Similarity = .identity
         var lastValidTime: Double? = nil
@@ -184,8 +182,6 @@ public enum Analyzer {
                         // the carried-forward motion): restart tracking like a shot start.
                         previousDisplayImage = nil
                         previousFeaturePrint = nil
-                        sequenceHandler = VNSequenceRequestHandler()
-                        trackRequest = VNTrackHomographicImageRegistrationRequest()
                         gapBeforeNextFrame = true
                         if probe.durationSeconds > 0 {
                             progress(min(1.0, max(0.0, timeSeconds / probe.durationSeconds)))
@@ -264,32 +260,14 @@ public enum Analyzer {
                         frameErrors.append("frame \(frameIndex): feature print failed: \(error.localizedDescription)")
                     }
 
-                    // First decodable image frame initializes the stateful tracker and starts shot 0 with identity motion.
+                    let currentPyramid = PointTracker.pyramid(of: currentDisplayImage, context: ciContext)
+
+                    // First decodable image frame starts shot 0 with identity motion.
                     if previousDisplayImage == nil {
                         if gapBeforeNextFrame {
                             frameErrors.append("frame \(frameIndex): motion not measured (previous frame had no image)")
                             gapBeforeNextFrame = false
                         }
-                        do {
-                            try performSequenceRequest(
-                                trackRequest,
-                                with: sequenceHandler,
-                                pixelBuffer: pixelBuffer,
-                                cgOrientation: cgOrientation,
-                                ciImage: currentDisplayImage,
-                                useCIImage: usedFallbackCIScale
-                            )
-                        } catch let error as StabilizeError where error == .cancelled {
-                            throw error
-                        } catch {
-                            frameErrors.append(
-                                "frame \(frameIndex): tracker initialization failed: \(error.localizedDescription)"
-                            )
-                        }
-                        if Task.isCancelled {
-                            throw StabilizeError.cancelled
-                        }
-
                         let didFail = !frameErrors.isEmpty
                         frames.append(FrameMotion(
                             time: timeSeconds,
@@ -300,6 +278,7 @@ public enum Analyzer {
                             failureReason: didFail ? frameErrors.joined(separator: "; ") : nil
                         ))
                         previousDisplayImage = currentDisplayImage
+                        previousPyramid = currentPyramid
                         previousFeaturePrint = currentFeaturePrint
                         lastValidMotion = .identity
                         if probe.durationSeconds > 0 {
@@ -311,40 +290,13 @@ public enum Analyzer {
 
                     let prevImage = previousDisplayImage!
 
-                    // 2. Stateful homographic registration against previous frame.
-                    var fittedMotion: Similarity? = nil
-                    var registrationErrorText: String? = nil
-
-                    do {
-                        try performSequenceRequest(
-                            trackRequest,
-                            with: sequenceHandler,
-                            pixelBuffer: pixelBuffer,
-                            cgOrientation: cgOrientation,
-                            ciImage: currentDisplayImage,
-                            useCIImage: usedFallbackCIScale
-                        )
-                        if Task.isCancelled {
-                            throw StabilizeError.cancelled
-                        }
-                        if let observation = trackRequest.results?.first {
-                            fittedMotion = fitSimilarity(
-                                fromHomography: observation.warpTransform,
-                                displaySize: displayExtent.size
-                            )
-                            if fittedMotion == nil {
-                                registrationErrorText = "degenerate homography"
-                            }
-                        } else {
-                            registrationErrorText = "no homographic observation returned"
-                        }
-                    } catch let error as StabilizeError where error == .cancelled {
-                        throw error
-                    } catch {
-                        if Task.isCancelled {
-                            throw StabilizeError.cancelled
-                        }
-                        registrationErrorText = error.localizedDescription
+                    // 2. Camera motion against the previous frame.
+                    let fittedMotion = previousPyramid.flatMap { previous in
+                        currentPyramid.flatMap { PointTracker.motion(from: previous, to: $0) }
+                    }
+                    let registrationErrorText = fittedMotion == nil ? "too few points agree on one camera motion" : nil
+                    if Task.isCancelled {
+                        throw StabilizeError.cancelled
                     }
 
                     let candidateMotion = fittedMotion ?? lastValidMotion
@@ -379,32 +331,8 @@ public enum Analyzer {
                     if isFeatureOutlier || isRegistrationFailureCut {
                         detectedCuts.append(frameIndex)
                         recentCutScores.removeAll(keepingCapacity: true)
-
-                        // Reset tracker and prime it with this frame as the start of the new shot.
-                        sequenceHandler = VNSequenceRequestHandler()
-                        trackRequest = VNTrackHomographicImageRegistrationRequest()
-                        do {
-                            try performSequenceRequest(
-                                trackRequest,
-                                with: sequenceHandler,
-                                pixelBuffer: pixelBuffer,
-                                cgOrientation: cgOrientation,
-                                ciImage: currentDisplayImage,
-                                useCIImage: usedFallbackCIScale
-                            )
-                        } catch let error as StabilizeError where error == .cancelled {
-                            throw error
-                        } catch {
-                            frameErrors.append(
-                                "frame \(frameIndex): tracker reinitialization after cut failed: \(error.localizedDescription)"
-                            )
-                        }
-                        if Task.isCancelled {
-                            throw StabilizeError.cancelled
-                        }
-
                         // By design, a registration failure AT a detected cut is expected (the scene changed)
-                        // and does not mark the frame failed; other errors (feature print, tracker reset) do.
+                        // and does not mark the frame failed; other errors (feature print) do.
                         lastValidMotion = .identity
                         let cutFailed = !frameErrors.isEmpty
                         frames.append(FrameMotion(
@@ -463,6 +391,7 @@ public enum Analyzer {
                     }
 
                     previousDisplayImage = currentDisplayImage
+                    previousPyramid = currentPyramid
                     previousFeaturePrint = currentFeaturePrint
 
                     if probe.durationSeconds > 0 {
@@ -497,76 +426,6 @@ public enum Analyzer {
             analysisWidth: actualAnalysisWidth,
             analysisHeight: actualAnalysisHeight
         )
-    }
-
-    private static func performSequenceRequest(
-        _ request: VNRequest,
-        with handler: VNSequenceRequestHandler,
-        pixelBuffer: CVPixelBuffer,
-        cgOrientation: CGImagePropertyOrientation,
-        ciImage: CIImage,
-        useCIImage: Bool
-    ) throws {
-        if useCIImage {
-            try handler.perform([request], on: ciImage, orientation: .up)
-        } else {
-            try handler.perform([request], on: pixelBuffer, orientation: cgOrientation)
-        }
-        if Task.isCancelled {
-            throw StabilizeError.cancelled
-        }
-    }
-
-    // MARK: - Homography -> Similarity Conversion
-
-    /// Converts Vision's `VNImageHomographicAlignmentObservation.warpTransform` into our contract `Similarity`.
-    ///
-    /// Coordinate & direction conclusion:
-    /// - Coordinate space: Vision's `VNImageAlignmentObservation` family (`alignmentTransform` and `warpTransform`)
-    ///   operates in oriented Core Image pixel coordinates: origin at bottom-left `(0, 0)`, x right (`0...width`),
-    ///   y up (`0...height`), matching `CIImage` extent coordinates.
-    /// - Direction: `VNTrackHomographicImageRegistrationRequest` aligns the current (floating) frame onto the
-    ///   previous (reference) frame, so `p_previous ~ warpTransform * p_current`.
-    /// - Therefore, mapping a 3×3 grid of current-frame pixel points `q_curr` through `warpTransform` yields
-    ///   their corresponding previous-frame pixel positions `p_prev`. Converting both to normalized display
-    ///   coordinates (origin centre, y up, 1 unit = display height) and fitting `from: prevPoints, to: currPoints`
-    ///   yields the contract motion (`previous -> current`).
-    private static func fitSimilarity(fromHomography warp: simd_float3x3, displaySize: CGSize) -> Similarity? {
-        // VERIFY: confirm with synthetic sign-recovery test on macOS 15 CI that VNTrackHomographicImageRegistrationRequest.warpTransform is in bottom-left pixel space and maps current (floating) -> previous (reference) rather than normalized [0,1] or previous -> current.
-        let w = Double(displaySize.width)
-        let h = Double(displaySize.height)
-        guard w > 1, h > 1 else { return nil }
-
-        let fractions = [0.2, 0.5, 0.8]
-        var prevPoints: [SIMD2<Double>] = []
-        var currPoints: [SIMD2<Double>] = []
-        prevPoints.reserveCapacity(9)
-        currPoints.reserveCapacity(9)
-
-        for fy in fractions {
-            for fx in fractions {
-                let qx = fx * w
-                let qy = fy * h
-                let projected = warp * simd_float3(Float(qx), Float(qy), 1.0)
-                guard projected.z.isFinite, abs(projected.z) > 1e-6 else {
-                    return nil
-                }
-                let px = Double(projected.x / projected.z)
-                let py = Double(projected.y / projected.z)
-                guard px.isFinite, py.isFinite else {
-                    return nil
-                }
-
-                prevPoints.append(pixelToNormalized(x: px, y: py, width: w, height: h))
-                currPoints.append(pixelToNormalized(x: qx, y: qy, width: w, height: h))
-            }
-        }
-
-        return SimilarityFit.fit(from: prevPoints, to: currPoints)
-    }
-
-    private static func pixelToNormalized(x: Double, y: Double, width: Double, height: Double) -> SIMD2<Double> {
-        SIMD2<Double>((x - width * 0.5) / height, (y - height * 0.5) / height)
     }
 
     // MARK: - Photometric Residual (Core Image)
@@ -719,12 +578,12 @@ public enum Analyzer {
         measuredResidual: Double?,
         registrationFailed: Bool
     ) -> Bool {
-        guard score >= minFeatureCutDistance else { return false }
+        // A frame the tracker still lines up with the previous one is the same shot, however different it scores.
+        // (Fast motion or motion blur alone can triple the feature distance.)
+        guard score >= minFeatureCutDistance,
+              registrationFailed || (measuredResidual ?? 0.0) > maxValidResidual else { return false }
         if history.isEmpty {
-            // Before any baseline distance exists in the current shot, avoid cascading false cuts if Vision's
-            // absolute feature distance scale is > 0.65 on smooth motion by also checking alignment mismatch.
-            let hasAlignmentMismatch = registrationFailed || ((measuredResidual ?? 0.0) > maxValidResidual)
-            return score >= 0.65 && hasAlignmentMismatch
+            return score >= 0.65
         }
         let med = median(of: history)
         if history.count < 3 {

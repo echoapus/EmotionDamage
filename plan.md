@@ -33,12 +33,12 @@ Build: a single Swift package with no `.xcodeproj` (`StabCore` library, plus `st
 |---|---|---|
 | Downscaled grayscale analysis frames (#2) | `AVAssetReaderTrackOutput` with `kCVPixelBufferWidthKey/HeightKey`, `420v`: the decoder scales, and the Y plane is the gray image | vImage/Metal downscale |
 | Display orientation for analysis (#35) | `VNImageRequestHandler(cvPixelBuffer:orientation:)` with the orientation derived from `preferredTransform` | Manual rotation |
-| Frame-to-frame motion (#3) | `VNTrackHomographicImageRegistrationRequest` (stateful, built for video) | Optical flow + hand-written RANSAC |
+| Frame-to-frame motion (#3) | `PointTracker`: Lucas–Kanade grid + RANSAC similarity fit. Replaced `VNTrackHomographicImageRegistrationRequest`, which has no outlier rejection and invented rotation/zoom on real clips with foreground subjects and netting | Optical flow (`VNGenerateOpticalFlowRequest`): similar motion, about 10× slower |
 | Confidence (#4) | Core Image: warp previous frame by H → `CIDifferenceBlendMode` → `CIAreaAverage` = residual | Inlier counting |
 | Scene-cut score (#21) | `VNGenerateImageFeaturePrintRequest` + `computeDistance` between adjacent frames, plus the residual jump | Luma histogram χ² |
 | Fingerprint hashes (#6) | CryptoKit `SHA256` | — |
 | Sidecar persistence (#5, #8) | `Codable` + `JSONEncoder`, `Data.write(options: .atomic)` | Manual temp + rename |
-| Smoothing (#10–12) | Accelerate `vDSP.convolve` with a Gaussian kernel | Hand-written filter loop |
+| Smoothing (#10–12) | `L1Path`: L1-optimal camera path with the crop as a constraint. Replaced the Gaussian, which could only be cut back frame by frame when it left the crop | Accelerate `vDSP.convolve` with a Gaussian kernel |
 | Transform math | `simd`, `CGAffineTransform`, `CGRect.contains` | Matrix helpers |
 | Warp, crop, scale on GPU (#14, #18–19) | Core Image on Metal (`CIImage.transformed`, IOSurface-backed `CVPixelBuffer`) | Metal YUV kernels, `CVMetalTextureCache` plumbing |
 | Preview + before/after (#20, #31) | `AVPlayer` + `AVPlayerItem.videoComposition`, AVKit `VideoPlayer` | `AVPlayerItemVideoOutput` + `MTKView` + display shader |
@@ -57,7 +57,7 @@ Build: a single Swift package with no `.xcodeproj` (`StabCore` library, plus `st
 ### 3.1 Motion estimation (S1)
 
 - Read the video at analysis size (long edge 960 by default, configurable) in `420v`, so the decoder does the scaling for free.
-- Pass each buffer to one `VNTrackHomographicImageRegistrationRequest` together with its display orientation. The request returns H relative to the previous frame.
+- (Superseded by `PointTracker`, see the table above.) Pass each buffer to one `VNTrackHomographicImageRegistrationRequest` together with its display orientation. The request returns H relative to the previous frame.
 - Reduce H to a similarity transform: map a 3×3 grid of points through H, then do a closed-form least-squares similarity fit (Umeyama, about 20 lines of `simd`). This is the only custom math in analysis.
 - Confidence = the Core Image residual after warping. Frames above a threshold are marked `failed`: the last valid transform is carried forward and the reason is recorded, for example `frame 1247: residual 0.31 (max 0.12)` (#43, N5).
 - RFP §9 verification: unit tests generate synthetic frames with Core Image (shift, rotate and scale by known amounts) and assert sign and magnitude. These tests are written first.
@@ -79,7 +79,7 @@ Build: a single Swift package with no `.xcodeproj` (`StabCore` library, plus `st
 ### 3.4 Smoothing (S3, #10–13, #41)
 
 - For each shot, accumulate the motion into a trajectory `(x, y, θ unwrapped, log s)`.
-- **Smooth mode:** `vDSP.convolve` with a Gaussian, σ = (seconds / 2) × nominal fps, with reflection padding. Seconds are converted to frames using the nominal frame rate. For VFR material that is an approximation of the kernel width only; timestamps are still passed through exactly (A10 is about timing, not the kernel).
+- **Smooth mode:** `L1Path` minimizes absolute velocity, acceleration and jerk plus the distance to the raw path, inside the chosen crop. Back-and-forth movement shorter than 4 × seconds is removed; longer pans are followed. Seconds are converted to frames using the nominal frame rate.
 - **Lock mode:** the target is the mean of the shot.
 - Correction = smoothed ∘ raw⁻¹, stored as a `CGAffineTransform` per frame. Recomputing is sub-millisecond, and a slider change just installs a new composition (#10, N2).
 
@@ -88,7 +88,7 @@ Build: a single Swift package with no `.xcodeproj` (`StabCore` library, plus `st
 Nothing native does this, so it stays custom (about 40 lines):
 - Crop c% = a centered window scaled by 1/(1−c). The resolution loss is stated in the UI and the docs (#15).
 - Required crop = the maximum over the clip of the smallest crop for which the 4 corners of the window, mapped through the inverse correction, stay inside the source (`CGRect.contains`).
-- If the user's crop is below that, clamp the correction on those frames (bisect a blend toward identity), list the clamped frames, and offer "Use required crop" (#17).
+- Smooth plans inside the chosen crop, so it reports the crop it *uses*. In Lock, if the user's crop is below that, clamp the correction on those frames (bisect a blend toward identity), list the clamped frames, and offer "Use required crop" (#17).
 
 ### 3.6 Composition: render, preview, export share it (S4, #18–20, #31, #35)
 
