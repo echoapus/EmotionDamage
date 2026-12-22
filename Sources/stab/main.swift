@@ -76,7 +76,8 @@ func analyze(_ url: URL, args: [String]) async throws -> (ProbeResult, Sidecar, 
 
 func render(_ url: URL, args: [String]) async throws {
     let (probe, sidecar, settings, plan) = try await analyze(url, args: args)
-    let codec = option("--codec", in: args).flatMap(ExportCodec.init(rawValue:)) ?? (probe.isHDR ? .hevc : .h264)
+    let codec = option("--codec", in: args).flatMap(ExportCodec.init(rawValue:))
+        ?? ExportCodec.h264.supported(for: probe)
     let destination = option("--out", in: args).map { URL(fileURLWithPath: $0) }
         ?? Exporter.defaultDestination(for: url, codec: codec)
     let composition = try await StabilizationComposition.make(
@@ -91,13 +92,27 @@ let args = Array(CommandLine.arguments.dropFirst())
 guard args.count >= 2 else { fail(usage, code: 64) }
 let url = URL(fileURLWithPath: args[1])
 
-do {
+let work = Task {
     switch args[0] {
     case "probe": printProbe(try await Probe.probe(url))
     case "analyze": _ = try await analyze(url, args: args)
     case "render": try await render(url, args: args)
     default: fail(usage, code: 64)
     }
+}
+
+// Ctrl-C cancels the task so the exporter removes its partial file; a second Ctrl-C kills the process.
+signal(SIGINT, SIG_IGN)
+let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
+interrupt.setEventHandler {
+    signal(SIGINT, SIG_DFL)
+    work.cancel()
+}
+interrupt.resume()
+
+do {
+    try await work.value
 } catch {
-    fail("stab: \((error as? LocalizedError)?.errorDescription ?? String(describing: error))")
+    fail("stab: \((error as? LocalizedError)?.errorDescription ?? String(describing: error))",
+         code: work.isCancelled ? 130 : 1)
 }

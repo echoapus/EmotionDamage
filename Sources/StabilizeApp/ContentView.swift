@@ -22,6 +22,18 @@ struct ContentView: View {
             detailsSection
         }
         .padding(16)
+        .contentShape(Rectangle())
+        .dropDestination(
+            for: URL.self,
+            action: { urls, _ in
+                guard !model.isBusy, let first = urls.first else { return false }
+                model.open(first)
+                return true
+            },
+            isTargeted: { targeted in
+                isDropTargeted = targeted && !model.isBusy
+            }
+        )
         .fileImporter(
             isPresented: $isFileImporterPresented,
             allowedContentTypes: [.movie],
@@ -77,18 +89,6 @@ struct ContentView: View {
                         (isDropTargeted && !model.isBusy) ? Color.accentColor : Color.secondary.opacity(0.35),
                         lineWidth: (isDropTargeted && !model.isBusy) ? 2 : 1
                     )
-            )
-            // VERIFY: confirm .dropDestination(for: URL.self, action:isTargeted:) delivers Finder file URLs in an SPM macOS 15 executable.
-            .dropDestination(
-                for: URL.self,
-                action: { urls, _ in
-                    guard !model.isBusy, let first = urls.first else { return false }
-                    model.open(first)
-                    return true
-                },
-                isTargeted: { targeted in
-                    isDropTargeted = targeted && !model.isBusy
-                }
             )
             .onChange(of: model.isBusy) { _, busy in
                 if busy {
@@ -167,7 +167,7 @@ struct ContentView: View {
     private var playerSection: some View {
         VStack(spacing: 8) {
             VideoPlayer(player: model.player)
-                .frame(minHeight: 260, maxHeight: .infinity)
+                .frame(minHeight: 100, maxHeight: .infinity)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
 
             HStack {
@@ -350,12 +350,15 @@ struct ContentView: View {
         }
 
         let hostingView = NSHostingView(rootView: accessory)
-        // VERIFY: confirm NSHostingView.fittingSize sizes NSSavePanel.accessoryView and SwiftUI Pickers remain interactive during NSSavePanel.runModal() on macOS 15.
         hostingView.frame = NSRect(origin: .zero, size: hostingView.fittingSize)
         panel.accessoryView = hostingView
 
-        if panel.runModal() == .OK, let destination = panel.url {
-            model.export(to: destination)
+        // A sheet, not runModal(): the SwiftUI pickers do not open inside a modal session.
+        guard let window = NSApp.keyWindow else { return }
+        panel.beginSheetModal(for: window) { response in
+            if response == .OK, let destination = panel.url {
+                model.export(to: destination)
+            }
         }
     }
 
@@ -410,7 +413,7 @@ private struct ExportAccessoryView: View {
         Binding(
             get: { model.codec },
             set: { newValue in
-                model.codec = newValue
+                model.selectCodec(newValue)
                 onCodecChange(newValue)
             }
         )
