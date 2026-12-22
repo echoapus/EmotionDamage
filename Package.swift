@@ -14,7 +14,9 @@ let package = Package(
     targets: [
         .target(name: "StabCore", swiftSettings: swift5),
         .executableTarget(name: "stab", dependencies: ["StabCore"], swiftSettings: swift5),
-        .executableTarget(name: "StabilizeApp", dependencies: ["StabCore"], swiftSettings: swift5),
+        // AVKit must be linked explicitly: SwiftUI's VideoPlayer aborts at launch without it.
+        .executableTarget(name: "StabilizeApp", dependencies: ["StabCore"], swiftSettings: swift5,
+                          linkerSettings: [.linkedFramework("AVKit")]),
         .testTarget(name: "StabCoreTests", dependencies: ["StabCore"], swiftSettings: swift5),
     ]
 )

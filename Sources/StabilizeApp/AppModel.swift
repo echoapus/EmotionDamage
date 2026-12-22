@@ -33,12 +33,7 @@ final class AppModel: ObservableObject {
             }
         }
     }
-    @Published var codec: ExportCodec {
-        didSet {
-            guard codec != oldValue else { return }
-            settingsStore.saveCodec(codec)
-        }
-    }
+    @Published private(set) var codec: ExportCodec
     @Published private(set) var plan: CorrectionPlan?
     @Published private(set) var reportText: String = ""
     @Published private(set) var phase: Phase = .idle
@@ -172,6 +167,7 @@ final class AppModel: ObservableObject {
                 self.sourceURL = url
                 self.probe = probeResult
                 self.fingerprint = fp
+                self.codec = self.settingsStore.loadCodec().supported(for: probeResult)
 
                 if let existing {
                     self.sidecar = existing
@@ -348,6 +344,12 @@ final class AppModel: ObservableObject {
     }
 
     // MARK: - Export
+
+    /// Saves only what the user picks, so the HEVC fallback for a 10-bit file does not replace their preference.
+    func selectCodec(_ newCodec: ExportCodec) {
+        codec = newCodec
+        settingsStore.saveCodec(newCodec)
+    }
 
     func defaultExportDestination(for targetCodec: ExportCodec? = nil) -> URL? {
         guard let sourceURL else { return nil }

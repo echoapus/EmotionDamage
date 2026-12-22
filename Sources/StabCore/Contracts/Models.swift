@@ -219,4 +219,9 @@ public enum ExportCodec: String, Codable, Sendable, CaseIterable {
 
     /// Can this codec carry an HDR (HLG/PQ, 10-bit) source without converting it to SDR (#28)?
     public var carriesHDR: Bool { self != .h264 }
+
+    /// `self`, or HEVC when the source is HDR or 10-bit and H.264 would be refused.
+    public func supported(for probe: ProbeResult) -> ExportCodec {
+        self == .h264 && (probe.isHDR || probe.bitsPerComponent > 8) ? .hevc : self
+    }
 }
