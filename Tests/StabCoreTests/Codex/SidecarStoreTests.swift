@@ -130,3 +130,22 @@ private func fingerprint() -> Fingerprint {
         try SidecarStore.save(sidecar, for: missing.appendingPathComponent("clip.mov"))
     }
 }
+
+@Test func manualCutsSurviveAFormatVersionChange() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let fingerprint = fingerprint()
+    defer { try? FileManager.default.removeItem(at: SidecarStore.fallbackURL(for: fingerprint)) }
+    let video = directory.appendingPathComponent("clip.mov")
+    let analysis = AnalysisResult(frames: [], detectedCuts: [], analysisWidth: 1, analysisHeight: 1)
+    var old = Sidecar(fingerprint: fingerprint, analysis: analysis, nominalFrameRate: 30,
+                      cutsAdded: [5], cutsRemoved: [9])
+    old.formatVersion = 1
+    try JSONEncoder().encode(old).write(to: SidecarStore.sidecarURL(for: video), options: .atomic)
+
+    #expect(SidecarStore.load(for: video, expecting: fingerprint) == nil)
+    let manual = SidecarStore.manualCuts(for: video, expecting: fingerprint)
+    #expect(manual.added == [5] && manual.removed == [9])
+    let other = Fingerprint(fileSize: 1, modificationTime: 1, headHash: "other", tailHash: "tail")
+    #expect(SidecarStore.manualCuts(for: video, expecting: other).added.isEmpty)
+}

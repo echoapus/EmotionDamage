@@ -271,7 +271,7 @@ struct ContentView: View {
                     .frame(width: 54, alignment: .trailing)
 
                 if let plan = model.plan {
-                    Text(Self.cropHint(for: plan))
+                    Text(Self.cropHint(for: plan, mode: model.settings.mode))
                         .font(.caption)
                         .foregroundStyle(plan.clampedFrames.isEmpty ? Color.secondary : Color.orange)
                         .monospacedDigit()
@@ -396,8 +396,8 @@ struct ContentView: View {
         return String(format: "%.2f s", seconds)
     }
 
-    private static func cropHint(for plan: CorrectionPlan) -> String {
-        let base = String(format: "needs %.1f %%", plan.requiredCropPercent)
+    private static func cropHint(for plan: CorrectionPlan, mode: SmoothingMode) -> String {
+        let base = String(format: "%@ %.1f %%", mode == .lock ? "needs" : "uses", plan.requiredCropPercent)
         let clampedCount = plan.clampedFrames.count
         guard clampedCount > 0 else { return base }
         let noun = clampedCount == 1 ? "frame" : "frames"

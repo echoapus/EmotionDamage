@@ -56,7 +56,10 @@ func analyze(_ url: URL, args: [String]) async throws -> (ProbeResult, Sidecar, 
         let longEdge = option("--long-edge", in: args).flatMap(Int.init) ?? 960
         let analysis = try await Analyzer.analyze(url, probe: probe, longEdge: longEdge,
                                                   progress: progressPrinter("analyzing"))
-        sidecar = Sidecar(fingerprint: fingerprint, analysis: analysis, nominalFrameRate: probe.nominalFrameRate)
+        let manual = SidecarStore.manualCuts(for: url, expecting: fingerprint) // kept across a format-version change
+        sidecar = Sidecar(fingerprint: fingerprint, analysis: analysis, nominalFrameRate: probe.nominalFrameRate,
+                          cutsAdded: manual.added.filter { $0 >= 1 && $0 < analysis.frames.count },
+                          cutsRemoved: manual.removed.filter { $0 >= 1 && $0 < analysis.frames.count })
         let written = try SidecarStore.save(sidecar, for: url)
         print("sidecar: written \(written.path)")
     }

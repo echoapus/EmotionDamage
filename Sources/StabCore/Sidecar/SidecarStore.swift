@@ -14,10 +14,20 @@ public enum SidecarStore {
     }
 
     public static func load(for video: URL, expecting expected: Fingerprint) -> Sidecar? {
+        newest(for: video, expecting: expected, anyVersion: false)
+    }
+
+    /// Manual cut edits from a sidecar of any format version, so the re-analysis a format change forces keeps them.
+    public static func manualCuts(for video: URL, expecting expected: Fingerprint) -> (added: [Int], removed: [Int]) {
+        guard let old = newest(for: video, expecting: expected, anyVersion: true) else { return ([], []) }
+        return (old.cutsAdded, old.cutsRemoved)
+    }
+
+    private static func newest(for video: URL, expecting expected: Fingerprint, anyVersion: Bool) -> Sidecar? {
         let candidates = [sidecarURL(for: video), fallbackURL(for: expected)].compactMap { url -> (Sidecar, Date?)? in
             guard let data = try? Data(contentsOf: url),
                   let sidecar = try? JSONDecoder().decode(Sidecar.self, from: data),
-                  sidecar.formatVersion == Sidecar.currentFormatVersion,
+                  anyVersion || sidecar.formatVersion == Sidecar.currentFormatVersion,
                   sidecar.fingerprint == expected else {
                 return nil
             }

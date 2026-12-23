@@ -59,13 +59,13 @@ private final class CancellableTaskBox: @unchecked Sendable {
     }
 }
 
-/// Ensures Vision registration actually ran and produced non-identity motion (excluding frame 0 and identity cut frames).
-private func assertVisionAvailable(_ result: AnalysisResult) -> Bool {
+/// Ensures registration actually ran and produced non-identity motion (excluding frame 0 and identity cut frames).
+private func assertMotionMeasured(_ result: AnalysisResult) -> Bool {
     let validNonIdentity = result.frames.dropFirst().filter { !$0.failed && $0.motion != .identity }
     let hasMotion = !validNonIdentity.isEmpty
     let reason = result.frames.first(where: \.failed)?.failureReason
         ?? "0 frames had failed == false with non-identity motion"
-    #expect(hasMotion, "Vision homographic registration unavailable or produced no valid motion on this machine: \(reason)")
+    #expect(hasMotion, "Registration produced no valid motion on this machine: \(reason)")
     return hasMotion
 }
 
@@ -93,7 +93,7 @@ private func assertVisionAvailable(_ result: AnalysisResult) -> Bool {
         #expect(analysis.frames[0].motion == .identity)
         #expect(analysis.detectedCuts.isEmpty)
 
-        guard assertVisionAvailable(analysis) else { return }
+        guard assertMotionMeasured(analysis) else { return }
 
         let validFrames = analysis.frames.dropFirst().filter { !$0.failed }
         #expect(validFrames.count >= 11)
@@ -145,7 +145,7 @@ private func assertVisionAvailable(_ result: AnalysisResult) -> Bool {
         #expect(analysis.analysisHeight == 640)
         try #require(analysis.frames.count == 12)
 
-        guard assertVisionAvailable(analysis) else { return }
+        guard assertMotionMeasured(analysis) else { return }
 
         let validFrames = analysis.frames.dropFirst().filter { !$0.failed }
         #expect(validFrames.count >= 9)
@@ -183,7 +183,7 @@ private func assertVisionAvailable(_ result: AnalysisResult) -> Bool {
         let analysis = try await Analyzer.analyze(clipURL, probe: probe, longEdge: 640)
 
         try #require(analysis.frames.count == 30)
-        guard assertVisionAvailable(analysis) else { return }
+        guard assertMotionMeasured(analysis) else { return }
 
         #expect(
             analysis.detectedCuts.contains(cutFrame),
@@ -221,7 +221,7 @@ private func assertVisionAvailable(_ result: AnalysisResult) -> Bool {
         let analysis = try await Analyzer.analyze(clipURL, probe: probe, longEdge: 640)
 
         try #require(analysis.frames.count == 45)
-        guard assertVisionAvailable(analysis) else { return }
+        guard assertMotionMeasured(analysis) else { return }
 
         #expect(
             analysis.detectedCuts.contains(cut1),
