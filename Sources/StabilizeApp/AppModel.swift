@@ -251,8 +251,11 @@ final class AppModel: ObservableObject {
                 }
 
                 let newFrameCount = analysis.frames.count
-                let preservedAdded = (self.sidecar?.cutsAdded ?? []).filter { $0 >= 1 && $0 < newFrameCount }
-                let preservedRemoved = (self.sidecar?.cutsRemoved ?? []).filter { $0 >= 1 && $0 < newFrameCount }
+                // No sidecar loaded: one of an older format version may still hold manual cut edits.
+                let manual = self.sidecar.map { ($0.cutsAdded, $0.cutsRemoved) }
+                    ?? SidecarStore.manualCuts(for: url, expecting: fp)
+                let preservedAdded = manual.0.filter { $0 >= 1 && $0 < newFrameCount }
+                let preservedRemoved = manual.1.filter { $0 >= 1 && $0 < newFrameCount }
                 let builtSidecar = Sidecar(
                     fingerprint: fp,
                     analysis: analysis,

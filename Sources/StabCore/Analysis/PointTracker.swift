@@ -17,8 +17,9 @@ enum PointTracker {
     private static let minPoints = 20
     /// Below this share of agreeing points the frames do not show the same scene (or it is unreadable).
     private static let minInlierFraction = 0.3
-    /// Inlier distance in normalized units (frame height = 1): 0.8 px at 540 lines.
-    private static let inlierTolerance = 0.0015
+    /// Inlier distance in analysis pixels: tracking error is a pixel amount whatever the analysis size
+    /// (a fixed share of the height would be 0.46 px at --long-edge 540 and reject good points).
+    static let inlierTolerancePixels = 0.8
 
     /// Luma pyramid, top row first, finest level first. Nil when nothing was rendered.
     static func pyramid(of image: CIImage, context: CIContext) -> [Level]? {
@@ -75,13 +76,15 @@ enum PointTracker {
             }
         }
         let found = matches.compactMap { $0 }
-        return robustFit(from: found.map(\.from), to: found.map(\.to))
+        return robustFit(from: found.map(\.from), to: found.map(\.to), tolerance: inlierTolerancePixels / h)
     }
 
-    static func robustFit(from p: [SIMD2<Double>], to q: [SIMD2<Double>]) -> Similarity? {
+    /// `tolerance` is in normalized units (frame height = 1); the default is 0.8 px at 540 lines.
+    static func robustFit(from p: [SIMD2<Double>], to q: [SIMD2<Double>],
+                          tolerance: Double = inlierTolerancePixels / 540) -> Similarity? {
         guard p.count >= minPoints, p.count == q.count else { return nil }
         func inliers(_ m: Similarity) -> [Int] {
-            p.indices.filter { simd_length(m.apply(p[$0]) - q[$0]) < inlierTolerance }
+            p.indices.filter { simd_length(m.apply(p[$0]) - q[$0]) < tolerance }
         }
         var rng = SeededGenerator() // seeded: the same clip must always give the same analysis
         var best: [Int] = []

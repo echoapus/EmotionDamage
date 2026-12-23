@@ -60,13 +60,20 @@ enum L1Path {
         var moves = [Double](repeating: 0, count: rowCount)
         var duals = terms.map { [Double](repeating: 0, count: $0.count) }
 
-        func cost(_ terms: [[Double]], _ moves: [Double], _ eps: [Double], _ barrier: Double) -> Double {
+        // Cost at `terms + step * termChange`, `moves + step * moveChange`, without building those arrays
+        // (the line search tries up to 30 steps per Newton step).
+        func cost(_ step: Double, _ termChange: [[Double]], _ moveChange: [Double],
+                  _ eps: [Double], _ barrier: Double) -> Double {
             var sum = 0.0
             for k in terms.indices {
-                for v in terms[k] { sum += weights[k] * (v * v + eps[k] * eps[k]).squareRoot() }
+                let w = weights[k], e2 = eps[k] * eps[k], t = terms[k], c = termChange[k]
+                for j in t.indices {
+                    let v = t[j] + step * c[j]
+                    sum += w * (v * v + e2).squareRoot()
+                }
             }
             for k in moves.indices {
-                let b = limits[k % 2], room = b * b - moves[k] * moves[k]
+                let b = limits[k % 2], v = moves[k] + step * moveChange[k], room = b * b - v * v
                 guard room > 0 else { return .infinity }
                 sum -= barrier * log(room)
             }
@@ -104,12 +111,10 @@ enum L1Path {
                 solveBanded(&hessian, &delta)
 
                 let termChange = terms.indices.map { differences(delta, $0) }, moveChange = cornerMoves(delta)
-                let before = cost(terms, moves, eps, barrier)
+                let before = cost(0, termChange, moveChange, eps, barrier)
                 var step = 1.0, accepted = false
                 for _ in 0..<30 {
-                    let newTerms = terms.indices.map { k in zip(terms[k], termChange[k]).map { $0 + step * $1 } }
-                    let newMoves = zip(moves, moveChange).map { $0 + step * $1 }
-                    if cost(newTerms, newMoves, eps, barrier) < before {
+                    if cost(step, termChange, moveChange, eps, barrier) < before {
                         for k in terms.indices {
                             let w = weights[k]
                             for j in terms[k].indices {
@@ -119,8 +124,8 @@ enum L1Path {
                             }
                         }
                         for j in d.indices { d[j] += step * delta[j] }
-                        terms = newTerms
-                        moves = newMoves
+                        terms = terms.indices.map { k in zip(terms[k], termChange[k]).map { $0 + step * $1 } }
+                        moves = zip(moves, moveChange).map { $0 + step * $1 }
                         accepted = true
                         break
                     }
